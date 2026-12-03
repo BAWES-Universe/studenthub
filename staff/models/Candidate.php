@@ -256,17 +256,17 @@ class Candidate extends \common\models\Candidate {
             }
 
             if (
-                isset($this->oldAttributes['candidate_civil_photo_front']) && 
-                $this->candidate_civil_photo_front != $this->oldAttributes['candidate_civil_photo_front'] &&
-                !$this->updateCivilId('front')
+                $this->candidate_civil_photo_front
+                && $this->candidate_civil_photo_front != ($this->oldAttributes['candidate_civil_photo_front'] ?? null)
+                && !$this->updateCivilId('front')
             ) {
                 return false;
             }
 
             if (
-                isset($this->oldAttributes['candidate_civil_photo_back']) && 
-                $this->candidate_civil_photo_back != $this->oldAttributes['candidate_civil_photo_back'] &&
-                !$this->updateCivilId('back')
+                $this->candidate_civil_photo_back
+                && $this->candidate_civil_photo_back != ($this->oldAttributes['candidate_civil_photo_back'] ?? null)
+                && !$this->updateCivilId('back')
             ) {
                 return false;
             }

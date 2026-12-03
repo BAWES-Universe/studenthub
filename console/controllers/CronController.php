@@ -145,6 +145,7 @@ class CronController extends \yii\console\Controller {
                 DATE(candidate_civil_expiry_date) > DATE(NOW())"));
 
         $count = 0;
+        $updated = 0;
 
         $total = $query->count();
 
@@ -157,37 +158,35 @@ class CronController extends \yii\console\Controller {
                 Console::updateProgress($count, $total);
 
                 $response = Yii::$app->idExpiryDateExtractor
-                    ->extractExpiryDate("photos/" . $candidate->candidate_civil_photo_front);
+                    ->extractExpiryDate(\common\components\CivilIdDocumentRead::storageKey(
+                        $candidate->candidate_civil_photo_front
+                    ));
 
-                if ($response['operation'] == "success" ) {
-
-                    $date = array_pop($response['matches']);
-
-                    $dateTime = $date? strtotime(str_replace("/", "-", $date)): time();
-                    //$date = end($response['matches']);
-
-                    /*if($candidate->candidate_civil_expiry_date &&
-                        $dateTime <= strtotime($candidate->candidate_civil_expiry_date)) {
-                        continue;
-                    }*/
-
-                    //if correct date was added
-
-                    if($candidate->candidate_civil_expiry_date && $dateTime == strtotime($candidate->candidate_civil_expiry_date)) {
-                        continue;
-                    }
-
-                    Candidate::updateAll([
-                        "candidate_civil_expiry_date" => date("Y-m-d", $dateTime)
-                    ], [
-                        'candidate_id' => $candidate->candidate_id
-                    ]);
-
-                   //$this->stdout(date("Y-m-d", $dateTime) ." for #" . $candidate->candidate_id . " \n",
-                   //     Console::FG_RED, Console::BOLD);
+                $recognized = \common\components\CivilIdDocumentRead::usableExpiry($response);
+                $replacement = \common\components\CivilIdDocumentRead::replacementExpiry(
+                    $candidate->candidate_civil_expiry_date,
+                    $recognized,
+                    !empty($candidate->candidate_civil_need_verification)
+                );
+                if ($replacement === null) {
+                    continue;
                 }
+
+                // The row may have been renewed while the reader was working.
+                // Write only if it is still the confirmed document that was read.
+                $updated += Candidate::updateAll([
+                    'candidate_civil_expiry_date' => $replacement,
+                ], [
+                    'candidate_id' => $candidate->candidate_id,
+                    'candidate_civil_expiry_date' => $candidate->getAttribute('candidate_civil_expiry_date'),
+                    'candidate_civil_photo_front' => $candidate->getAttribute('candidate_civil_photo_front'),
+                    'candidate_civil_photo_back' => $candidate->getAttribute('candidate_civil_photo_back'),
+                    'candidate_civil_need_verification' => $candidate->getAttribute('candidate_civil_need_verification'),
+                ]);
             }
         }
+
+        $this->stdout("\nvalidate-civil-id updated {$updated}\n");
 
         CronLog::updateAll(['last_ran_at' => date('Y-m-d H:i:s')],
             ['task' => 'validate-civil-id']);

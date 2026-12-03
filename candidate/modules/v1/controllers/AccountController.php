@@ -518,23 +518,22 @@ class AccountController extends Controller
         }
 
         // DB committed first — only then best-effort remove the orphan object.
-        if ($oldFileName !== null && $oldFileName !== '') {
+        // A file still shown on the other side stays where it is.
+        if (\common\components\CivilIdPhotoCommit::mayDeleteStoredFile($oldFileName, $model->candidate_civil_photo_front)) {
             $s3Key = Candidate::normalizeCivilIdPermanentS3Key($oldFileName);
-            if ($s3Key !== '') {
-                try {
-                    Yii::$app->resourceManager->delete($s3Key);
-                } catch (\Throwable $e) {
-                    Yii::warning([
-                        'action'       => 'actionRemoveCivilPhotoBack',
-                        'candidate_id' => $model->candidate_id,
-                        'side'         => 'back',
-                        'filename'     => $oldFileName,
-                        's3_key'       => $s3Key,
-                        'reason'       => Candidate::classifyS3DeleteThrowable($e),
-                        'exception'    => get_class($e),
-                        'message'      => $e->getMessage(),
-                    ], 'candidate.civil-id');
-                }
+            try {
+                Yii::$app->resourceManager->delete($s3Key);
+            } catch (\Throwable $e) {
+                Yii::warning([
+                    'action'       => 'actionRemoveCivilPhotoBack',
+                    'candidate_id' => $model->candidate_id,
+                    'side'         => 'back',
+                    'filename'     => $oldFileName,
+                    's3_key'       => $s3Key,
+                    'reason'       => Candidate::classifyS3DeleteThrowable($e),
+                    'exception'    => get_class($e),
+                    'message'      => $e->getMessage(),
+                ], 'candidate.civil-id');
             }
         }
 
@@ -583,23 +582,22 @@ class AccountController extends Controller
         }
 
         // DB committed first — only then best-effort remove the orphan object.
-        if ($oldFileName !== null && $oldFileName !== '') {
+        // A file still shown on the other side stays where it is.
+        if (\common\components\CivilIdPhotoCommit::mayDeleteStoredFile($oldFileName, $model->candidate_civil_photo_back)) {
             $s3Key = Candidate::normalizeCivilIdPermanentS3Key($oldFileName);
-            if ($s3Key !== '') {
-                try {
-                    Yii::$app->resourceManager->delete($s3Key);
-                } catch (\Throwable $e) {
-                    Yii::warning([
-                        'action'       => 'actionRemoveCivilPhotoFront',
-                        'candidate_id' => $model->candidate_id,
-                        'side'         => 'front',
-                        'filename'     => $oldFileName,
-                        's3_key'       => $s3Key,
-                        'reason'       => Candidate::classifyS3DeleteThrowable($e),
-                        'exception'    => get_class($e),
-                        'message'      => $e->getMessage(),
-                    ], 'candidate.civil-id');
-                }
+            try {
+                Yii::$app->resourceManager->delete($s3Key);
+            } catch (\Throwable $e) {
+                Yii::warning([
+                    'action'       => 'actionRemoveCivilPhotoFront',
+                    'candidate_id' => $model->candidate_id,
+                    'side'         => 'front',
+                    'filename'     => $oldFileName,
+                    's3_key'       => $s3Key,
+                    'reason'       => Candidate::classifyS3DeleteThrowable($e),
+                    'exception'    => get_class($e),
+                    'message'      => $e->getMessage(),
+                ], 'candidate.civil-id');
             }
         }
 
@@ -1481,9 +1479,15 @@ class AccountController extends Controller
             ];
         }
         
-        $model->updateCivilId('back');
+        if (!$model->updateCivilId('back')) {
+            return [
+                'operation' => 'error',
+                'message' => $model->getErrors(),
+            ];
+        }
 
-        //reset to remove old id's data
+        // Clear the previous card details only as part of this save.
+        // save() keeps the previous file and row if validation or the write fails.
         $model->candidate_civil_expiry_date = null;
         $model->candidate_civil_id = null;
 
@@ -1533,9 +1537,15 @@ class AccountController extends Controller
             ];
         }
         
-        $model->updateCivilId('front');
+        if (!$model->updateCivilId('front')) {
+            return [
+                'operation' => 'error',
+                'message' => $model->getErrors(),
+            ];
+        }
 
-        //reset to remove old id's data
+        // Clear the previous card details only as part of this save.
+        // save() keeps the previous file and row if validation or the write fails.
         $model->candidate_civil_expiry_date = null;
         $model->candidate_civil_id = null;
 
@@ -1650,9 +1660,36 @@ class AccountController extends Controller
             ];
         }
 
+        $candidate->preserveSubmittedCivilDetails = true;
         $candidate->candidate_civil_id = trim($candidate_civil_id);
         $candidate->candidate_civil_expiry_date = $expiryDt->format('Y-m-d');
         $candidate->candidate_civil_need_verification = true;
+
+        $frontKey = Yii::$app->request->getBodyParam('civil_photo_front');
+        $backKey = Yii::$app->request->getBodyParam('civil_photo_back');
+
+        if (is_string($frontKey) && trim($frontKey) !== '') {
+            $candidate->candidate_civil_photo_front = urldecode(trim($frontKey));
+            if (!$candidate->updateCivilId('front')) {
+                $candidate->discardUncommittedCivilPhotos();
+                return [
+                    'operation' => 'error',
+                    'message' => $candidate->getErrors(),
+                ];
+            }
+        }
+
+        if (is_string($backKey) && trim($backKey) !== '') {
+            $candidate->candidate_civil_photo_back = urldecode(trim($backKey));
+            if (!$candidate->updateCivilId('back')) {
+                $candidate->discardUncommittedCivilPhotos();
+                return [
+                    'operation' => 'error',
+                    'message' => $candidate->getErrors(),
+                ];
+            }
+        }
+
         $candidate->scenario = 'updateCivilExpiryDateAndCivilID';
 
         try {
