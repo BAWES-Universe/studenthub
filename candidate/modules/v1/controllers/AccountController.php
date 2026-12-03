@@ -1490,6 +1490,7 @@ class AccountController extends Controller
         // save() keeps the previous file and row if validation or the write fails.
         $model->candidate_civil_expiry_date = null;
         $model->candidate_civil_id = null;
+        $model->candidate_civil_need_verification = true;
 
         if (!$model->save()) {
             return [
@@ -1548,6 +1549,7 @@ class AccountController extends Controller
         // save() keeps the previous file and row if validation or the write fails.
         $model->candidate_civil_expiry_date = null;
         $model->candidate_civil_id = null;
+        $model->candidate_civil_need_verification = true;
 
         if (!$model->save()) {
             return [
@@ -1688,6 +1690,10 @@ class AccountController extends Controller
                     'message' => $candidate->getErrors(),
                 ];
             }
+        }
+
+        if ((is_string($frontKey) && trim($frontKey) !== '') || (is_string($backKey) && trim($backKey) !== '')) {
+            $candidate->markAttributeDirty('candidate_civil_expiry_date');
         }
 
         $candidate->scenario = 'updateCivilExpiryDateAndCivilID';

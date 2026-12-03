@@ -130,6 +130,37 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
 
     /** @var array<string, array{old: string, new: string}> */
     private $_civilPhotoCopies = [];
+
+    /**
+     * A side already copied for this save must not be copied again in beforeSave.
+     */
+    protected function civilPhotoAlreadyStaged($side): bool
+    {
+        return isset($this->_civilPhotoCopies[$side]);
+    }
+
+    /**
+     * Copy a changed Civil ID photo before validation so the reader can open it.
+     */
+    protected function stageChangedCivilPhotos(): bool
+    {
+        foreach ([
+            'front' => 'candidate_civil_photo_front',
+            'back' => 'candidate_civil_photo_back',
+        ] as $side => $attribute) {
+            $next = $this->getAttribute($attribute);
+            $previous = $this->getOldAttribute($attribute);
+            if (!$next || $next == $previous || $this->civilPhotoAlreadyStaged($side)) {
+                continue;
+            }
+            if (!$this->updateCivilId($side)) {
+                $this->discardUncommittedCivilPhotos();
+                return false;
+            }
+        }
+
+        return true;
+    }
     
     // Array of attribute names and folder names to store them in the permanent bucket
     public $FILE_ATTRIBUTES = [
@@ -157,7 +188,7 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             // 'candidate_phone',
             [['university_id', 'country_id', 'candidate_email', 'candidate_birth_date',
                 'candidate_personal_photo', 'currency_code'], 'required'],
-            [['candidate_civil_photo_front', 'candidate_civil_photo_back'], 'required', 'except' => ['staffUpdate']],
+            [['candidate_civil_photo_front', 'candidate_civil_photo_back'], 'required', 'except' => ['staffUpdate', 'updateCivilExpiryDateAndCivilID']],
             [['candidate_name','candidate_name_ar'], 'trim'],
             [['candidate_password_hash'], 'required'],
             [['candidate_email_verification'], 'default', 'value' => self::EMAIL_NOT_VERIFIED],
@@ -365,10 +396,10 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
         $scenarios['tmpProfilePhoto'] = ['profile_photo', 'is_incomplete_profile'];
 
         $scenarios['updateCivilPhotoBack'] = ['candidate_civil_photo_back', "candidate_civil_expiry_date",
-            "candidate_civil_id", 'is_incomplete_profile'];
+            "candidate_civil_id", 'candidate_civil_need_verification', 'is_incomplete_profile'];
 
         $scenarios['updateCivilPhotoFront'] = ['candidate_civil_photo_front', "candidate_civil_expiry_date",
-            "candidate_civil_id", 'is_incomplete_profile'];
+            "candidate_civil_id", 'candidate_civil_need_verification', 'is_incomplete_profile'];
         
         $scenarios['updateNationality'] = ['country_id', 'is_incomplete_profile'];
 

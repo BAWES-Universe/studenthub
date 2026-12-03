@@ -69,13 +69,15 @@ class CivilIdDocumentRead
                 ? $response['matches']
                 : [];
 
-            if (!$foundDate && count($matches) > 0) {
+            if (count($matches) > 0) {
                 $date = (string) array_pop($matches);
                 $day = self::readerCalendarDay($date);
 
+                // Either side can be expired. A future date already taken from
+                // the front must not hide an expired replacement on the back.
                 if ($day !== '' && !self::expiryIsFuture($day, $kuwaitToday)) {
                     $error = 'expired';
-                } elseif ($day !== '') {
+                } elseif ($day !== '' && !$foundDate) {
                     $foundDate = true;
                     $expiry = $day;
                 }
@@ -87,10 +89,7 @@ class CivilIdDocumentRead
         };
 
         $readSide($frontStored, true);
-
-        if (!$foundDate) {
-            $readSide($backStored, false);
-        }
+        $readSide($backStored, false);
 
         return [
             'keys' => $keys,

@@ -97,7 +97,7 @@ $future = CivilIdDocumentRead::interpret(
     },
     strtotime('2026-12-01 12:00:00 UTC')
 );
-check('recognized date reads the prefixed front key only', $seen === ['photos/card-front.png']);
+check('a future front still checks the back photo', $seen === ['photos/card-front.png', 'photos/card-back.png']);
 check('recognized date is kept', $future['expiry'] === '2028-10-14');
 check('recognized id is kept', $future['civilId'] === '290101400004');
 check('recognized date has no error', $future['error'] === null);
@@ -190,6 +190,41 @@ $matched = [
     'civilId' => '290101400009',
     'error' => null,
 ];
+$expiredBack = CivilIdDocumentRead::interpret(
+    'valid-front.png',
+    'expired-back.png',
+    function ($key) {
+        if (strpos((string) $key, 'expired-back') !== false) {
+            return ['operation' => 'success', 'matches' => ['14/10/2020'], 'ids' => []];
+        }
+
+        return ['operation' => 'success', 'matches' => ['14/10/2028'], 'ids' => ['290101400145']];
+    },
+    strtotime('2026-12-01 12:00:00 UTC')
+);
+check('an expired back is rejected when the front has a future date', $expiredBack['error'] === 'expired');
+check('an expired back was read', in_array('photos/expired-back.png', $expiredBack['keys'], true));
+
+$unreadableBack = CivilIdDocumentRead::interpret(
+    'valid-front.png',
+    'unreadable-back.png',
+    function ($key) {
+        if (strpos((string) $key, 'unreadable-back') !== false) {
+            return ['operation' => 'success', 'matches' => [], 'ids' => []];
+        }
+
+        return ['operation' => 'success', 'matches' => ['14/10/2028'], 'ids' => ['290101400145']];
+    },
+    strtotime('2026-12-01 12:00:00 UTC')
+);
+check('an unreadable back stays saveable with the front date', $unreadableBack['error'] === null && $unreadableBack['expiry'] === '2028-10-14');
+
+$noNumber = [
+    'expiry' => '2028-10-14',
+    'civilId' => '',
+    'error' => null,
+];
+check('a matching future expiry confirms when the reader returns no ID', CivilIdDocumentRead::confirmsSubmission($noNumber, '2028-10-14', '290101400009', '2026-12-02') === true);
 check('a matching read confirms the submitted record', CivilIdDocumentRead::confirmsSubmission($matched, '2028-10-14', '290101400009', '2026-12-02') === true);
 check('a different recognized expiry stays pending', CivilIdDocumentRead::confirmsSubmission($matched, '2028-12-01', '290101400009', '2026-12-02') === false);
 check('a different recognized ID stays pending', CivilIdDocumentRead::confirmsSubmission($matched, '2028-10-14', '290101400093', '2026-12-02') === false);
