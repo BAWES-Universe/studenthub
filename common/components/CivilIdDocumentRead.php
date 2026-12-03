@@ -40,20 +40,45 @@ class CivilIdDocumentRead
 
     /**
      * @param callable $read function (string $storageKey): array
-     * @return array{keys: string[], expiry: ?string, civilId: ?string, error: ?string}
+     * @param array{replaced?: string[]} $options Sides this save is replacing.
+     *        An omitted list treats both sides as the submission being checked.
+     * @return array{keys: string[], expiry: ?string, civilId: ?string, error: ?string, dateConflict: bool, unreadableReplacement: bool, incomplete: bool}
      */
-    public static function interpret($frontStored, $backStored, callable $read, $now = null): array
+    public static function interpret($frontStored, $backStored, callable $read, $now = null, array $options = []): array
     {
         $now = $now === null ? time() : (int) $now;
         $kuwaitToday = self::kuwaitToday(new \DateTimeImmutable('@' . $now));
+        $replaced = isset($options['replaced']) && is_array($options['replaced'])
+            ? $options['replaced']
+            : ['front', 'back'];
         $keys = [];
         $expiry = null;
         $civilId = null;
         $error = null;
         $foundDate = false;
+        $dateConflict = false;
+        $unreadableReplacement = false;
+        $incomplete = false;
 
-        $readSide = function ($stored, $takeId) use ($read, $kuwaitToday, &$keys, &$expiry, &$civilId, &$error, &$foundDate) {
+        $readSide = function ($stored, $takeId, $side) use (
+            $read,
+            $kuwaitToday,
+            $replaced,
+            &$keys,
+            &$expiry,
+            &$civilId,
+            &$error,
+            &$foundDate,
+            &$dateConflict,
+            &$unreadableReplacement,
+            &$incomplete
+        ) {
+            $isReplacement = in_array($side, $replaced, true);
+
+            // A missing side can be renewed later. It cannot confirm the card,
+            // and it cannot hide an expired photo on the side being replaced.
             if ($stored === null || $stored === '') {
+                $incomplete = true;
                 return;
             }
 
@@ -62,25 +87,37 @@ class CivilIdDocumentRead
             $response = $read($key);
 
             if (!is_array($response) || ($response['operation'] ?? '') !== 'success') {
+                if ($isReplacement) {
+                    $unreadableReplacement = true;
+                }
                 return;
             }
 
             $matches = isset($response['matches']) && is_array($response['matches'])
                 ? $response['matches']
                 : [];
-
+            $day = '';
             if (count($matches) > 0) {
-                $date = (string) array_pop($matches);
-                $day = self::readerCalendarDay($date);
+                $day = self::readerCalendarDay((string) array_pop($matches));
+            }
 
-                // Either side can be expired. A future date already taken from
-                // the front must not hide an expired replacement on the back.
-                if ($day !== '' && !self::expiryIsFuture($day, $kuwaitToday)) {
-                    $error = 'expired';
-                } elseif ($day !== '' && !$foundDate) {
-                    $foundDate = true;
-                    $expiry = $day;
+            if ($day === '') {
+                if ($isReplacement) {
+                    $unreadableReplacement = true;
                 }
+            } elseif (!self::expiryIsFuture($day, $kuwaitToday)) {
+                // An expired replacement is rejected. An expired photo that this
+                // save did not change stays on file and leaves the renewal pending.
+                if ($isReplacement) {
+                    $error = 'expired';
+                } else {
+                    $incomplete = true;
+                }
+            } elseif (!$foundDate) {
+                $foundDate = true;
+                $expiry = $day;
+            } elseif ($expiry !== $day) {
+                $dateConflict = true;
             }
 
             if ($takeId && $civilId === null && !empty($response['ids']) && is_array($response['ids'])) {
@@ -88,14 +125,17 @@ class CivilIdDocumentRead
             }
         };
 
-        $readSide($frontStored, true);
-        $readSide($backStored, false);
+        $readSide($frontStored, true, 'front');
+        $readSide($backStored, false, 'back');
 
         return [
             'keys' => $keys,
             'expiry' => $expiry,
             'civilId' => $civilId,
             'error' => $error,
+            'dateConflict' => $dateConflict,
+            'unreadableReplacement' => $unreadableReplacement,
+            'incomplete' => $incomplete,
         ];
     }
 
@@ -175,6 +215,12 @@ class CivilIdDocumentRead
     public static function confirmsSubmission(array $result, $submittedExpiry, $submittedId, ?string $kuwaitToday = null): bool
     {
         if (($result['error'] ?? null) !== null) {
+            return false;
+        }
+
+        // Two future dates, an unreadable replacement, or a side that is still
+        // missing or expired cannot confirm. An empty recognized ID still can.
+        if (!empty($result['dateConflict']) || !empty($result['unreadableReplacement']) || !empty($result['incomplete'])) {
             return false;
         }
 

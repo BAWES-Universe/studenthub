@@ -1692,15 +1692,16 @@ class AccountController extends Controller
             }
         }
 
-        if ((is_string($frontKey) && trim($frontKey) !== '') || (is_string($backKey) && trim($backKey) !== '')) {
-            $candidate->markAttributeDirty('candidate_civil_expiry_date');
-        }
+        $loadedPhotos = [
+            'front' => $candidate->getOldAttribute('candidate_civil_photo_front'),
+            'back' => $candidate->getOldAttribute('candidate_civil_photo_back'),
+        ];
 
         $candidate->scenario = 'updateCivilExpiryDateAndCivilID';
 
         try {
 
-            if (!$candidate->save()) {
+            if (!$candidate->saveGuardedCivilRenewal($loadedPhotos)) {
                 return [
                     'operation' => 'error',
                     'message' => $candidate->errors,

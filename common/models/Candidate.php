@@ -481,10 +481,16 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
         //&& $this->nationality &&
         //            $this->nationality->iso == "KW"
 
-        //avoid partial data validation, checking expiry when full ID available
-
-        if (!$this->candidate_civil_photo_front || !$this->candidate_civil_photo_back) {
+        if (!$this->candidate_civil_photo_front && !$this->candidate_civil_photo_back) {
             return true;
+        }
+
+        $replaced = [];
+        if ($this->isAttributeChanged('candidate_civil_photo_front')) {
+            $replaced[] = 'front';
+        }
+        if ($this->isAttributeChanged('candidate_civil_photo_back')) {
+            $replaced[] = 'back';
         }
 
         $result = \common\components\CivilIdDocumentRead::interpret(
@@ -492,12 +498,15 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             $this->candidate_civil_photo_back,
             function ($key) {
                 return Yii::$app->idExpiryDateExtractor->extractExpiryDate($key);
-            }
+            },
+            null,
+            ['replaced' => $replaced === [] ? ['front', 'back'] : $replaced]
         );
 
-        // A replacement the reader recognizes as expired is rejected, including a
-        // card that expires today in Kuwait. An unreadable card, or two different
-        // future dates, can still be saved for review.
+        // A new photo the reader recognizes as expired is rejected even when the
+        // other side is missing. An unchanged expired side does not reject the
+        // renewal. An unreadable replacement, or two different future dates, can
+        // still be saved for review.
         if ($result['error'] === 'expired') {
             $this->addError('candidate_civil_photo_front', Yii::t('app', "Invalid Civil ID (Expired)"));
         }
@@ -3304,6 +3313,57 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             $this->getOldAttribute($idSide),
             $fileName
         );
+
+        return true;
+    }
+
+    /**
+     * Write this renewal only while both photos are still the pair this request
+     * loaded. The submitted expiry is stored with the new photos, so a nightly
+     * correction does not remain on them. A renewal that already replaced either
+     * photo is left unchanged, including its expiry.
+     *
+     * @param array{front: mixed, back: mixed} $loadedPhotos
+     */
+    public function saveGuardedCivilRenewal(array $loadedPhotos): bool
+    {
+        if (!$this->validate()) {
+            $this->discardUncommittedCivilPhotos();
+            return false;
+        }
+
+        $this->is_incomplete_profile = $this->isInCompleteProfile();
+        $this->candidate_pending_profile = implode(',', array_keys($this->pendingProfile));
+
+        $values = [];
+        foreach ([
+            'candidate_civil_id',
+            'candidate_civil_expiry_date',
+            'candidate_civil_need_verification',
+            'candidate_civil_photo_front',
+            'candidate_civil_photo_back',
+            'is_incomplete_profile',
+            'candidate_pending_profile',
+        ] as $attribute) {
+            $values[$attribute] = $this->getAttribute($attribute);
+        }
+
+        $updated = static::updateAll($values, ['and',
+            ['candidate_id' => $this->candidate_id],
+            ['candidate_civil_photo_front' => $loadedPhotos['front']],
+            ['candidate_civil_photo_back' => $loadedPhotos['back']],
+        ]);
+
+        if ($updated !== 1) {
+            $this->addError(
+                'candidate_civil_expiry_date',
+                Yii::t('candidate', 'Civil ID was updated. Review the latest card and try again.')
+            );
+            $this->discardUncommittedCivilPhotos();
+            return false;
+        }
+
+        $this->finishCivilPhotoReplacement();
 
         return true;
     }

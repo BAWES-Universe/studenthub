@@ -218,6 +218,70 @@ $unreadableBack = CivilIdDocumentRead::interpret(
     strtotime('2026-12-01 12:00:00 UTC')
 );
 check('an unreadable back stays saveable with the front date', $unreadableBack['error'] === null && $unreadableBack['expiry'] === '2028-10-14');
+check('an unreadable replacement does not confirm', CivilIdDocumentRead::confirmsSubmission($unreadableBack, '2028-10-14', '290101400145', '2026-12-02') === false);
+
+$oneSided = CivilIdDocumentRead::interpret(
+    'valid-one-front.png',
+    'expired-card-back.png',
+    function ($key) {
+        if (strpos((string) $key, 'expired-card-back') !== false) {
+            return ['operation' => 'success', 'matches' => ['14/10/2020'], 'ids' => []];
+        }
+
+        return ['operation' => 'success', 'matches' => ['14/10/2028'], 'ids' => ['290101400148']];
+    },
+    strtotime('2026-12-01 12:00:00 UTC'),
+    ['replaced' => ['front']]
+);
+check('an unchanged expired back does not reject the new front', $oneSided['error'] === null && $oneSided['expiry'] === '2028-10-14' && $oneSided['incomplete'] === true);
+check('a one-sided renewal of an expired card stays pending', CivilIdDocumentRead::confirmsSubmission($oneSided, '2028-10-14', '290101400148', '2026-12-02') === false);
+
+$expiredAlone = CivilIdDocumentRead::interpret(
+    'missing-expired-front.png',
+    null,
+    function () {
+        return ['operation' => 'success', 'matches' => ['14/10/2020'], 'ids' => []];
+    },
+    strtotime('2026-12-01 12:00:00 UTC'),
+    ['replaced' => ['front']]
+);
+check('an expired front is rejected when the back is missing', $expiredAlone['error'] === 'expired');
+
+$expiredBackAlone = CivilIdDocumentRead::interpret(
+    null,
+    'missing-expired-back.png',
+    function () {
+        return ['operation' => 'success', 'matches' => ['14/10/2020'], 'ids' => []];
+    },
+    strtotime('2026-12-01 12:00:00 UTC'),
+    ['replaced' => ['back']]
+);
+check('an expired back is rejected when the front is missing', $expiredBackAlone['error'] === 'expired');
+
+$conflict = CivilIdDocumentRead::interpret(
+    'conflict-new-front.png',
+    'conflict-new-back.png',
+    function ($key) {
+        if (strpos((string) $key, 'conflict-new-back') !== false) {
+            return ['operation' => 'success', 'matches' => ['14/10/2029'], 'ids' => []];
+        }
+
+        return ['operation' => 'success', 'matches' => ['14/10/2028'], 'ids' => ['290101400150']];
+    },
+    strtotime('2026-12-01 12:00:00 UTC')
+);
+check('different future dates stay saveable', $conflict['error'] === null && $conflict['dateConflict'] === true);
+check('different future dates do not confirm', CivilIdDocumentRead::confirmsSubmission($conflict, '2028-10-14', '290101400150', '2026-12-02') === false);
+
+$agreed = CivilIdDocumentRead::interpret(
+    'emptyid-new-front.png',
+    'emptyid-new-back.png',
+    function () {
+        return ['operation' => 'success', 'matches' => ['14/10/2028'], 'ids' => []];
+    },
+    strtotime('2026-12-01 12:00:00 UTC')
+);
+check('matching future dates still confirm when the reader returns no ID', CivilIdDocumentRead::confirmsSubmission($agreed, '2028-10-14', '290101400151', '2026-12-02') === true);
 
 $noNumber = [
     'expiry' => '2028-10-14',
