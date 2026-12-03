@@ -121,6 +121,46 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
     public const LEGACY_PERSONAL_PHOTO_S3_PREFIX = 'photos/';
 
     public $pendingProfile = [];
+
+    /**
+     * When true, a Civil ID save keeps the expiry and ID submitted in that request.
+     * The document reader can still reject a card it recognizes as expired.
+     */
+    public $preserveSubmittedCivilDetails = false;
+
+    /** @var array<string, array{old: string, new: string}> */
+    private $_civilPhotoCopies = [];
+
+    /**
+     * A side already copied for this save must not be copied again in beforeSave.
+     */
+    protected function civilPhotoAlreadyStaged($side): bool
+    {
+        return isset($this->_civilPhotoCopies[$side]);
+    }
+
+    /**
+     * Copy a changed Civil ID photo before validation so the reader can open it.
+     */
+    protected function stageChangedCivilPhotos(): bool
+    {
+        foreach ([
+            'front' => 'candidate_civil_photo_front',
+            'back' => 'candidate_civil_photo_back',
+        ] as $side => $attribute) {
+            $next = $this->getAttribute($attribute);
+            $previous = $this->getOldAttribute($attribute);
+            if (!$next || $next == $previous || $this->civilPhotoAlreadyStaged($side)) {
+                continue;
+            }
+            if (!$this->updateCivilId($side)) {
+                $this->discardUncommittedCivilPhotos();
+                return false;
+            }
+        }
+
+        return true;
+    }
     
     // Array of attribute names and folder names to store them in the permanent bucket
     public $FILE_ATTRIBUTES = [
@@ -148,7 +188,7 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             // 'candidate_phone',
             [['university_id', 'country_id', 'candidate_email', 'candidate_birth_date',
                 'candidate_personal_photo', 'currency_code'], 'required'],
-            [['candidate_civil_photo_front', 'candidate_civil_photo_back'], 'required', 'except' => ['staffUpdate']],
+            [['candidate_civil_photo_front', 'candidate_civil_photo_back'], 'required', 'except' => ['staffUpdate', 'updateCivilExpiryDateAndCivilID']],
             [['candidate_name','candidate_name_ar'], 'trim'],
             [['candidate_password_hash'], 'required'],
             [['candidate_email_verification'], 'default', 'value' => self::EMAIL_NOT_VERIFIED],
@@ -356,10 +396,10 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
         $scenarios['tmpProfilePhoto'] = ['profile_photo', 'is_incomplete_profile'];
 
         $scenarios['updateCivilPhotoBack'] = ['candidate_civil_photo_back', "candidate_civil_expiry_date",
-            "candidate_civil_id", 'is_incomplete_profile'];
+            "candidate_civil_id", 'candidate_civil_need_verification', 'is_incomplete_profile'];
 
         $scenarios['updateCivilPhotoFront'] = ['candidate_civil_photo_front', "candidate_civil_expiry_date",
-            "candidate_civil_id", 'is_incomplete_profile'];
+            "candidate_civil_id", 'candidate_civil_need_verification', 'is_incomplete_profile'];
         
         $scenarios['updateNationality'] = ['country_id', 'is_incomplete_profile'];
 
@@ -382,7 +422,8 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
         $scenarios['updateCivilExpiryDate'] = ["candidate_civil_need_verification", 'candidate_civil_expiry_date', 'is_incomplete_profile'];
 
         $scenarios['updateCivilExpiryDateAndCivilID'] = [
-            "candidate_civil_need_verification", 'candidate_civil_expiry_date', 'candidate_civil_id', 'is_incomplete_profile'];
+            "candidate_civil_need_verification", 'candidate_civil_expiry_date', 'candidate_civil_id',
+            'candidate_civil_photo_front', 'candidate_civil_photo_back', 'is_incomplete_profile'];
 
         $scenarios['updateBirthDate'] = ['candidate_birth_date', 'is_incomplete_profile'];
 
@@ -440,77 +481,53 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
         //&& $this->nationality &&
         //            $this->nationality->iso == "KW"
 
-        //avoid partial data validation, checking expiry when full ID available
-
-        if (!$this->candidate_civil_photo_front || !$this->candidate_civil_photo_back) {
+        if (!$this->candidate_civil_photo_front && !$this->candidate_civil_photo_back) {
             return true;
         }
 
-        $foundDate = false;
-
-        $response = Yii::$app->idExpiryDateExtractor
-            ->extractExpiryDate("photos/" . $this->candidate_civil_photo_front);
-
-        if ($response['operation'] == "success") {
-
-            if(sizeof($response['matches']) > 0) {
-                $date = array_pop($response['matches']);
-                $dateTime = strtotime(str_replace("/", "-", $date));
-
-                //as dates will be in different format
-
-                if (!empty($date) && $dateTime < time()) {
-                    $this->addError('candidate_civil_photo_front', Yii::t('app', "Invalid Civil ID (Expired)"));
-                } else if ($dateTime > 0) {
-                    $foundDate = true;
-                    $this->candidate_civil_expiry_date = date("Y-m-d", $dateTime);
-                }
-            }
-
-            if(sizeof($response['ids']) > 0) {
-                $this->candidate_civil_id = $response['ids'][0];
-            }
-
-        } else {
-            //    $this->addError('candidate_civil_photo_front', Yii::t('app', "Error on reading card"));
+        $replaced = [];
+        if ($this->isAttributeChanged('candidate_civil_photo_front')) {
+            $replaced[] = 'front';
+        }
+        if ($this->isAttributeChanged('candidate_civil_photo_back')) {
+            $replaced[] = 'back';
         }
 
-        // no need to check back if date found in first photo
+        $result = \common\components\CivilIdDocumentRead::interpret(
+            $this->candidate_civil_photo_front,
+            $this->candidate_civil_photo_back,
+            function ($key) {
+                return Yii::$app->idExpiryDateExtractor->extractExpiryDate($key);
+            },
+            null,
+            ['replaced' => $replaced === [] ? ['front', 'back'] : $replaced]
+        );
 
-        if (!$foundDate) {
+        // A new photo the reader recognizes as expired is rejected even when the
+        // other side is missing. An unchanged expired side does not reject the
+        // renewal. An unreadable replacement, or two different future dates, can
+        // still be saved for review.
+        if ($result['error'] === 'expired') {
+            $this->addError('candidate_civil_photo_front', Yii::t('app', "Invalid Civil ID (Expired)"));
+        }
 
-            $response = Yii::$app->idExpiryDateExtractor
-                ->extractExpiryDate("photos/" . $this->candidate_civil_photo_back);
+        if (!$this->preserveSubmittedCivilDetails) {
+            if ($result['expiry']) {
+                $this->candidate_civil_expiry_date = $result['expiry'];
+            }
 
-            if ($response['operation'] == "success" && sizeof($response['matches']) > 0) {
-
-                if(sizeof($response['matches']) > 0) {
-
-                    $date = array_pop($response['matches']);
-                    $dateTime = strtotime(str_replace("/", "-", $date));
-
-                    //as dates will be in different format
-
-                    if (!empty($date) && $dateTime < time()) {
-                    //if (empty($date) || $dateTime < time()) {
-                        $this->addError('candidate_civil_photo_front', Yii::t('app', "Invalid Civil ID (Expired)"));
-                    } else if ($dateTime > 0) {
-                        $foundDate = true;
-                        $this->candidate_civil_expiry_date = date("Y-m-d", $dateTime);
-                    }
-                }
-
-                //as civil id
-                /*if(sizeof($response['ids']) > 0) {
-                    $this->candidate_civil_id = array_pop($response['ids']);
-                }*/
-
-            } else {
-                //    $this->addError('candidate_civil_photo_back', Yii::t('app', "Error on reading card"));
+            if ($result['civilId']) {
+                $this->candidate_civil_id = $result['civilId'];
             }
         }
 
-        if($this->candidate_civil_expiry_date && $this->candidate_civil_id) {
+        // A typed number and expiry stay pending unless the reader read the same
+        // real future date, and the same ID number when it read one.
+        if (\common\components\CivilIdDocumentRead::confirmsSubmission(
+            $result,
+            $this->candidate_civil_expiry_date,
+            $this->candidate_civil_id
+        )) {
             $this->candidate_civil_need_verification = false;
         }
 
@@ -636,8 +653,14 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
      */
     public function validateCivilExpiry()
     {
-        if($this->candidate_civil_expiry_date && strtotime($this->candidate_civil_expiry_date) < strtotime(date('Y-m-d')))
-        {
+        if ($this->scenario === 'staffUpdate' && !$this->isAttributeChanged('candidate_civil_expiry_date')) {
+            return;
+        }
+
+        $today = \common\components\CivilIdDocumentRead::kuwaitToday();
+        if ($this->candidate_civil_expiry_date
+            && !\common\components\CivilIdDocumentRead::expiryIsFuture($this->candidate_civil_expiry_date, $today)
+        ) {
             $this->addError('candidate_civil_expiry_date', Yii::t('candidate','Candidate have expired civil id.'));
         }
     }
@@ -3123,24 +3146,7 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             return '';
         }
 
-        $v = ltrim(trim((string)$stored), '/');
-
-        if ($v === '') {
-            return '';
-        }
-
-        if (strpos($v, 'photos/') === 0) {
-            return $v;
-        }
-
-        if (strpos($v, 'candidate-civil-id/') === 0) {
-            $rest = substr($v, strlen('candidate-civil-id/'));
-            $basename = basename($rest);
-
-            return $basename === '' ? '' : ('photos/' . $basename);
-        }
-
-        return 'photos/' . $v;
+        return \common\components\CivilIdDocumentRead::storageKey($stored);
     }
 
     /**
@@ -3270,6 +3276,7 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
                 'message'      => $e->getMessage(),
             ], 'candidate.civil-id');
 
+            $this->$idSide = $this->getOldAttribute($idSide);
             $this->addError($idSide, Yii::t('app', 'file not available to save.'));
 
             return false;
@@ -3301,16 +3308,351 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             ], 'candidate.civil-id');
         }
 
-        // 3) Best-effort delete of the old permanent-bucket file. deleteFile()
-        //    now logs and swallows missing-object failures for civil-id.
-        $oldNorm = self::normalizeCivilIdPermanentS3Key($this->oldAttributes[$idSide] ?? '');
-        $newNorm = self::normalizeCivilIdPermanentS3Key((string)$fileName);
-
-        if ($oldNorm !== '' && $oldNorm !== $newNorm) {
-            $this->deleteFile('civil-id', $side);
-        }
+        // The previous file stays until save() confirms the database change.
+        $this->_civilPhotoCopies[$side] = \common\components\CivilIdPhotoCommit::plan(
+            $this->getOldAttribute($idSide),
+            $fileName
+        );
 
         return true;
+    }
+
+    /**
+     * Write this renewal only while both photos are still the pair this request
+     * loaded. The submitted expiry is stored with the new photos, so a nightly
+     * correction does not remain on them. A newer student-entered expiry is kept
+     * with the photos that belong to it. A renewal that already replaced either
+     * photo is left unchanged, including its expiry.
+     *
+     * @param array{front: mixed, back: mixed} $loadedPhotos
+     */
+    public function saveGuardedCivilRenewal(array $loadedPhotos): bool
+    {
+        if (!$this->validate()) {
+            $this->discardUncommittedCivilPhotos();
+            return false;
+        }
+
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $stored = $this->storedCivilRenewalRow();
+            if (!is_array($stored)) {
+                $this->addError(
+                    'candidate_civil_expiry_date',
+                    Yii::t('candidate', 'Civil ID was updated. Review the latest card and try again.')
+                );
+                $this->discardUncommittedCivilPhotos();
+                return false;
+            }
+
+            if ($this->submittedCivilRenewalMatches($stored)) {
+                return true;
+            }
+
+            $referenced = [
+                $stored['candidate_civil_photo_front'] ?? null,
+                $stored['candidate_civil_photo_back'] ?? null,
+            ];
+            $photosMatch = $this->sameCivilPhoto($stored['candidate_civil_photo_front'] ?? null, $loadedPhotos['front'] ?? null)
+                && $this->sameCivilPhoto($stored['candidate_civil_photo_back'] ?? null, $loadedPhotos['back'] ?? null);
+            if (
+                !$photosMatch
+                || \common\components\CivilIdPhotoCommit::keepNewerStudentExpiry(
+                    $this->getOldAttribute('candidate_updated_at'),
+                    $stored['candidate_updated_at'] ?? null,
+                    $stored['candidate_civil_expiry_date'] ?? null,
+                    $this->candidate_civil_expiry_date
+                )
+            ) {
+                $this->addError(
+                    'candidate_civil_expiry_date',
+                    Yii::t('candidate', 'Civil ID was updated. Review the latest card and try again.')
+                );
+                $this->discardUncommittedCivilPhotos($referenced);
+                return false;
+            }
+
+            $completeness = $this->completenessForCivilRenewal();
+            $this->is_incomplete_profile = $completeness['is_incomplete_profile'];
+            $this->candidate_pending_profile = $completeness['candidate_pending_profile'];
+            $values = [];
+            foreach ([
+                'candidate_civil_id',
+                'candidate_civil_expiry_date',
+                'candidate_civil_need_verification',
+                'candidate_civil_photo_front',
+                'candidate_civil_photo_back',
+                'is_incomplete_profile',
+                'candidate_pending_profile',
+            ] as $attribute) {
+                $values[$attribute] = $this->getAttribute($attribute);
+            }
+            $values['candidate_updated_at'] = new Expression('NOW()');
+
+            $updated = static::updateAll($values, ['and',
+                ['candidate_id' => $this->candidate_id],
+                ['candidate_civil_photo_front' => $loadedPhotos['front']],
+                ['candidate_civil_photo_back' => $loadedPhotos['back']],
+                ['candidate_updated_at' => $stored['candidate_updated_at']],
+            ]);
+            if ($updated === 1) {
+                $this->finishCivilPhotoReplacement();
+                $this->publishGuardedCivilRenewal($stored, $values);
+                return true;
+            }
+        }
+
+        $this->addError(
+            'candidate_civil_expiry_date',
+            Yii::t('candidate', 'Civil ID was updated. Review the latest card and try again.')
+        );
+        $this->discardUncommittedCivilPhotos($this->storedCivilPhotoKeys());
+        return false;
+    }
+
+    /**
+     * Remove a replacement that was copied but not committed. The previous file
+     * is kept, as is any file the current database row still references.
+     *
+     * @param array<int, string|null> $stillReferenced
+     */
+    public function discardUncommittedCivilPhotos(array $stillReferenced = [])
+    {
+        if (!\common\components\CivilIdPhotoCommit::needsStorage($this->_civilPhotoCopies)) {
+            $this->_civilPhotoCopies = [];
+            return;
+        }
+
+        \common\components\CivilIdPhotoCommit::applyFailure(
+            Yii::$app->resourceManager,
+            array_values($this->_civilPhotoCopies),
+            array_merge([
+                $this->getOldAttribute('candidate_civil_photo_front'),
+                $this->getOldAttribute('candidate_civil_photo_back'),
+            ], $stillReferenced)
+        );
+        $this->_civilPhotoCopies = [];
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function storedCivilRenewalRow()
+    {
+        $row = static::find()
+            ->where(['candidate_id' => $this->candidate_id])
+            ->asArray()
+            ->one();
+
+        return is_array($row) ? $row : null;
+    }
+
+    /**
+     * @return array<int, string|null>
+     */
+    private function storedCivilPhotoKeys(): array
+    {
+        $row = $this->storedCivilRenewalRow();
+        if (!is_array($row)) {
+            return [];
+        }
+
+        return [
+            $row['candidate_civil_photo_front'] ?? null,
+            $row['candidate_civil_photo_back'] ?? null,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $stored
+     */
+    private function submittedCivilRenewalMatches(array $stored): bool
+    {
+        return $this->sameCivilPhoto($stored['candidate_civil_id'] ?? null, $this->candidate_civil_id)
+            && substr((string) ($stored['candidate_civil_expiry_date'] ?? ''), 0, 10) === substr((string) $this->candidate_civil_expiry_date, 0, 10)
+            && (int) ($stored['candidate_civil_need_verification'] ?? 0) === (int) (bool) $this->candidate_civil_need_verification
+            && $this->sameCivilPhoto($stored['candidate_civil_photo_front'] ?? null, $this->candidate_civil_photo_front)
+            && $this->sameCivilPhoto($stored['candidate_civil_photo_back'] ?? null, $this->candidate_civil_photo_back);
+    }
+
+    /**
+     * @param mixed $left
+     * @param mixed $right
+     */
+    private function sameCivilPhoto($left, $right): bool
+    {
+        return trim((string) $left) === trim((string) $right);
+    }
+
+    /**
+     * Completeness comes from the stored profile plus this renewal. A staff edit
+     * that landed while the reader was working must not be marked incomplete
+     * from the snapshot this request loaded.
+     *
+     * @return array{is_incomplete_profile: bool, candidate_pending_profile: string}
+     */
+    private function completenessForCivilRenewal(): array
+    {
+        $fresh = static::findOne($this->candidate_id);
+        if (!$fresh) {
+            $fresh = $this;
+        }
+
+        foreach ([
+            'candidate_civil_id',
+            'candidate_civil_expiry_date',
+            'candidate_civil_need_verification',
+            'candidate_civil_photo_front',
+            'candidate_civil_photo_back',
+        ] as $attribute) {
+            $fresh->setAttribute($attribute, $this->getAttribute($attribute));
+        }
+        $fresh->pendingProfile = [];
+        $incomplete = (bool) $fresh->isInCompleteProfile();
+
+        return [
+            'is_incomplete_profile' => $incomplete,
+            'candidate_pending_profile' => implode(',', array_keys($fresh->pendingProfile)),
+        ];
+    }
+
+    /**
+     * The conditional write bypasses model events. Publish the same search and
+     * profile-update behavior a successful save() would publish.
+     *
+     * @param array<string, mixed> $stored
+     * @param array<string, mixed> $values
+     */
+    private function publishGuardedCivilRenewal(array $stored, array $values): void
+    {
+        $changed = [];
+        foreach ($values as $attribute => $value) {
+            if ($value instanceof Expression) {
+                $changed[$attribute] = $stored[$attribute] ?? null;
+                continue;
+            }
+            $previous = $stored[$attribute] ?? null;
+            if ((string) $previous !== (string) $value) {
+                $changed[$attribute] = $previous;
+            }
+        }
+
+        $fresh = static::findOne($this->candidate_id);
+        if ($fresh) {
+            foreach ($fresh->getAttributes() as $name => $value) {
+                $this->setAttribute($name, $value);
+            }
+            // save() leaves the timestamp behavior expression in memory, and the
+            // search payload uses the application clock for that value.
+            $this->candidate_updated_at = new Expression('NOW()');
+        }
+
+        $this->afterSave(false, $changed);
+    }
+
+    /**
+     * Remove the previous file after the replacement is stored.
+     */
+    public function finishCivilPhotoReplacement()
+    {
+        if (!\common\components\CivilIdPhotoCommit::needsStorage($this->_civilPhotoCopies)) {
+            $this->_civilPhotoCopies = [];
+            return;
+        }
+
+        \common\components\CivilIdPhotoCommit::applySuccess(
+            Yii::$app->resourceManager,
+            array_values($this->_civilPhotoCopies),
+            [
+                $this->candidate_civil_photo_front,
+                $this->candidate_civil_photo_back,
+            ]
+        );
+        $this->_civilPhotoCopies = [];
+    }
+
+    /**
+     * The database row is the source of truth after an exception. Delete only
+     * the files that the stored row no longer references.
+     */
+    private function reconcileCivilPhotosWithDatabase()
+    {
+        $plans = $this->_civilPhotoCopies;
+        $this->_civilPhotoCopies = [];
+
+        if (!\common\components\CivilIdPhotoCommit::needsStorage($plans)) {
+            return;
+        }
+
+        try {
+            $row = static::find()
+                ->select(['candidate_civil_photo_front', 'candidate_civil_photo_back'])
+                ->where(['candidate_id' => $this->candidate_id])
+                ->asArray()
+                ->one();
+        } catch (\Throwable $e) {
+            return;
+        }
+
+        if (!is_array($row)) {
+            return;
+        }
+
+        $columns = [
+            'front' => 'candidate_civil_photo_front',
+            'back' => 'candidate_civil_photo_back',
+        ];
+        $committed = true;
+        foreach ($plans as $side => $plan) {
+            $attribute = $columns[$side] ?? null;
+            if ($attribute === null) {
+                continue;
+            }
+            if ((string) $row[$attribute] !== (string) $this->getAttribute($attribute)) {
+                $committed = false;
+            }
+        }
+
+        $referenced = [
+            $row['candidate_civil_photo_front'],
+            $row['candidate_civil_photo_back'],
+        ];
+        if ($committed) {
+            \common\components\CivilIdPhotoCommit::applySuccess(Yii::$app->resourceManager, array_values($plans), $referenced);
+        } else {
+            \common\components\CivilIdPhotoCommit::applyFailure(Yii::$app->resourceManager, array_values($plans), $referenced);
+        }
+    }
+
+    /**
+     * @param bool $runValidation
+     * @param array|null $attributeNames
+     * @return bool
+     */
+    public function save($runValidation = true, $attributeNames = null)
+    {
+        // Staff records a photo plan from beforeSave, which runs inside
+        // parent::save(). Decide cleanup only after that has had a chance to
+        // record one, so an unrelated save still never touches photo storage.
+        try {
+            $saved = parent::save($runValidation, $attributeNames);
+        } catch (\Throwable $e) {
+            if (\common\components\CivilIdPhotoCommit::needsStorage($this->_civilPhotoCopies)) {
+                $this->reconcileCivilPhotosWithDatabase();
+            }
+            throw $e;
+        }
+
+        if (!\common\components\CivilIdPhotoCommit::needsStorage($this->_civilPhotoCopies)) {
+            return $saved;
+        }
+
+        if ($saved) {
+            $this->finishCivilPhotoReplacement();
+        } else {
+            $this->discardUncommittedCivilPhotos();
+        }
+
+        return $saved;
     }
 
     /**
