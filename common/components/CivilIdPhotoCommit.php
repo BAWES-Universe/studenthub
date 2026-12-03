@@ -52,6 +52,28 @@ class CivilIdPhotoCommit
     }
 
     /**
+     * A student date-only save changes the update time. Keep that later expiry
+     * and the photos it was entered with. A nightly correction changes the expiry
+     * without changing the update time, so the student renewal still replaces it.
+     *
+     * @param mixed $loadedUpdatedAt
+     * @param mixed $storedUpdatedAt
+     * @param mixed $storedExpiry
+     * @param mixed $submittedExpiry
+     */
+    public static function keepNewerStudentExpiry($loadedUpdatedAt, $storedUpdatedAt, $storedExpiry, $submittedExpiry): bool
+    {
+        if ((string) $storedUpdatedAt === (string) $loadedUpdatedAt) {
+            return false;
+        }
+
+        $storedDay = substr((string) $storedExpiry, 0, 10);
+        $submittedDay = substr((string) $submittedExpiry, 0, 10);
+
+        return $storedDay !== '' && $submittedDay !== '' && $storedDay > $submittedDay;
+    }
+
+    /**
      * Files to delete after the database outcome is known.
      * A committed row keeps every key it still stores, including one key shared
      * by both sides. An uncommitted row keeps its previous files and drops the

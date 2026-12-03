@@ -488,6 +488,40 @@ foreach (CivilIdPhotoCommit::keysToRemove($sharedPlans, true, ['replaced-front.p
 check('a shared key still used by the other side stays', ($shared->files['photos/shared.png'] ?? null) === 'shared-bytes');
 check('the replacement referenced by the row stays', ($shared->files['photos/replaced-front.png'] ?? null) === 'front-bytes');
 
+$losingPlans = [
+    ['old' => 'photos/shared-old-front.png', 'new' => 'photos/shared-key-front.png'],
+];
+$losing = new MemoryStorage();
+$losing->files = [
+    'photos/shared-old-front.png' => 'old-bytes',
+    'photos/shared-key-front.png' => 'shared-bytes',
+];
+foreach (CivilIdPhotoCommit::keysToRemove($losingPlans, false, ['shared-key-front.png', 'shared-old-back.png']) as $key) {
+    $losing->delete($key);
+}
+check('a losing renewal keeps a file the winning row references', ($losing->files['photos/shared-key-front.png'] ?? null) === 'shared-bytes');
+check('an identical retry does not remove the stored file', CivilIdPhotoCommit::keysToRemove([
+    ['old' => 'photos/shared-key-front.png', 'new' => 'photos/shared-key-front.png'],
+], false, []) === []);
+check('a newer student expiry is kept when that save changed the update time', CivilIdPhotoCommit::keepNewerStudentExpiry(
+    '2026-12-03 13:22:22',
+    '2026-12-03 17:11:43',
+    '2032-08-08',
+    '2030-05-05'
+) === true);
+check('a nightly correction does not outrank the student renewal', CivilIdPhotoCommit::keepNewerStudentExpiry(
+    '2026-12-03 13:22:22',
+    '2026-12-03 13:22:22',
+    '2032-08-08',
+    '2030-05-05'
+) === false);
+check('an older student expiry does not block a newer photo renewal', CivilIdPhotoCommit::keepNewerStudentExpiry(
+    '2026-12-03 13:22:22',
+    '2026-12-03 17:11:43',
+    '2028-01-01',
+    '2031-09-09'
+) === false);
+
 if ($failed > 0) {
     echo "{$failed} failed\n";
     exit(1);
