@@ -66,11 +66,15 @@ class IdExpiryDateExtractor extends Component
             //$datePattern = '/(0[1-9]|1[0-2])\/([0-2][0-9]|3[01])\/(19|20)\d\d/';//MM/DD/YYYY
 
             $dates = [];
+            $lines = [];
 
             foreach ($blocks as $block) {
                 if ($block['BlockType'] == 'LINE') {
-                    if (preg_match($datePattern, $block['Text'], $matches)) {
-                        $dates[] = $matches[0];
+                    $lines[] = $block['Text'];
+                    if (preg_match_all($datePattern, $block['Text'], $matches) > 0) {
+                        foreach ($matches[0] as $date) {
+                            $dates[] = $date;
+                        }
                     }
                 }
             }
@@ -94,7 +98,8 @@ class IdExpiryDateExtractor extends Component
                 return [
                     "operation" => "success",
                     "matches" => $dates,
-                    "ids" => $ids
+                    "ids" => $ids,
+                    "lines" => $lines
                 ];
             }
 

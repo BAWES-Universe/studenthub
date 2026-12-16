@@ -24,6 +24,26 @@ function check($label, $condition)
     echo "FAIL {$label}\n";
 }
 
+/** The success body extractExpiryDate returns for these LINE texts. Ids are empty. */
+function extractorLinePayload(array $lines): array
+{
+    $matches = [];
+    foreach ($lines as $line) {
+        if (preg_match_all('/([0-2][0-9]|3[01])\/(0[1-9]|1[0-2])\/(19|20)\d\d/', (string) $line, $found) > 0) {
+            foreach ($found[0] as $date) {
+                $matches[] = $date;
+            }
+        }
+    }
+
+    return [
+        'operation' => 'success',
+        'matches' => $matches,
+        'lines' => $lines,
+        'ids' => [],
+    ];
+}
+
 final class MemoryStorage
 {
     public $files = [];
@@ -521,6 +541,392 @@ check('an older student expiry does not block a newer photo renewal', CivilIdPho
     '2028-01-01',
     '2031-09-09'
 ) === false);
+
+$loadedNumber = [
+    'id' => '290101400001',
+    'front' => 'front-a.png',
+    'back' => 'back-a.png',
+    'updated_at' => '2026-12-15 10:00:00',
+];
+$staffNumber = [
+    'id' => '290101400222',
+    'front' => 'front-a.png',
+    'back' => 'back-a.png',
+    'updated_at' => '2026-12-15 10:00:00',
+    'expiry' => '2031-01-01',
+];
+check('a same-second staff number conflicts', CivilIdPhotoCommit::renewalConflicts($loadedNumber, $staffNumber, '2031-01-01') === true);
+$staffLater = $staffNumber;
+$staffLater['updated_at'] = '2026-12-15 10:00:01';
+check('a later staff number conflicts even when the expiry is unchanged', CivilIdPhotoCommit::renewalConflicts($loadedNumber, $staffLater, '2031-01-01') === true);
+$legitimateNumber = $staffNumber;
+$legitimateNumber['id'] = '290101400001';
+check('a number edit of the loaded card does not conflict', CivilIdPhotoCommit::renewalConflicts($loadedNumber, $legitimateNumber, '2031-01-01') === false);
+$guard = CivilIdPhotoCommit::renewalWriteGuard($loadedNumber, $staffNumber['updated_at']);
+check('the conditional write still requires the loaded number', $guard['candidate_civil_id'] === '290101400001'
+    && $guard['candidate_civil_photo_front'] === 'front-a.png'
+    && $guard['candidate_civil_photo_back'] === 'back-a.png');
+check('an identical retry matches the stored number', CivilIdPhotoCommit::renewalAlreadyStored([
+    'id' => '290101400222',
+    'expiry' => '2031-01-01',
+    'pending' => 1,
+    'front' => 'front-a.png',
+    'back' => 'back-a.png',
+], [
+    'id' => '290101400222',
+    'expiry' => '2031-01-01 00:00:00',
+    'pending' => 1,
+    'front' => 'front-a.png',
+    'back' => 'back-a.png',
+]) === true);
+check('a different number is not an identical retry', CivilIdPhotoCommit::renewalAlreadyStored([
+    'id' => '290101400222',
+    'expiry' => '2031-01-01',
+    'pending' => 1,
+    'front' => 'front-a.png',
+    'back' => 'back-a.png',
+], [
+    'id' => '290101400001',
+    'expiry' => '2031-01-01',
+    'pending' => 1,
+    'front' => 'front-a.png',
+    'back' => 'back-a.png',
+]) === false);
+
+$losingCopy = new MemoryStorage();
+$losingCopy->files = [
+    'photos/front-a.png' => 'front-bytes',
+    'photos/back-a.png' => 'back-bytes',
+    'photos/new-front.png' => 'new-bytes',
+];
+CivilIdPhotoCommit::applyFailure(
+    $losingCopy,
+    [CivilIdPhotoCommit::plan('front-a.png', 'new-front.png')],
+    ['front-a.png', 'back-a.png']
+);
+check('the losing photo copy is removed', !isset($losingCopy->files['photos/new-front.png']));
+check('the referenced front still opens', ($losingCopy->files['photos/front-a.png'] ?? null) === 'front-bytes');
+check('the referenced back still opens', ($losingCopy->files['photos/back-a.png'] ?? null) === 'back-bytes');
+
+$birthThenExpiry = ['Date of Birth', '15/12/2004', 'Date of Issue', '01/01/2020', 'Expiry Date', '14/10/2028'];
+$expiryThenBirth = ['14/10/2028', 'Expiry Date', '01/01/2020', 'Date of Issue', '15/12/2004', 'Date of Birth'];
+$labeled = function ($lines) {
+    return [
+        'operation' => 'success',
+        'matches' => ['15/12/2004', '01/01/2020', '14/10/2028'],
+        'lines' => $lines,
+        'ids' => ['290101400145'],
+    ];
+};
+$ordered = CivilIdDocumentRead::interpret(
+    'labeled-front.png',
+    'labeled-back.png',
+    function ($key) use ($birthThenExpiry, $expiryThenBirth, $labeled) {
+        if (strpos((string) $key, 'labeled-back') !== false) {
+            return $labeled($expiryThenBirth);
+        }
+
+        return $labeled($birthThenExpiry);
+    },
+    strtotime('2026-12-01 12:00:00 UTC')
+);
+check('labeled dates keep the expiry on both sides whatever the printed order', $ordered['error'] === null
+    && $ordered['ambiguous'] === false
+    && $ordered['expiry'] === '2028-10-14');
+check('a labeled expiry still confirms when the reader returns no id', CivilIdDocumentRead::confirmsSubmission([
+    'expiry' => $ordered['expiry'],
+    'civilId' => '',
+    'error' => null,
+    'ambiguous' => false,
+], '2028-10-14', '290101400145', '2026-12-02') === true);
+check('a labeled expiry stays pending when the returned number differs', CivilIdDocumentRead::confirmsSubmission(
+    $ordered,
+    '2028-10-14',
+    '290101400999',
+    '2026-12-02'
+) === false);
+
+$expiredLabel = CivilIdDocumentRead::interpret(
+    'expired-label-front.png',
+    'expired-label-back.png',
+    function () {
+        return [
+            'operation' => 'success',
+            'matches' => ['15/12/2004', '14/10/2020'],
+            'lines' => ['Date of Birth', '15/12/2004', 'Expiry Date', '14/10/2020'],
+            'ids' => [],
+        ];
+    },
+    strtotime('2026-12-01 12:00:00 UTC'),
+    ['replaced' => ['front', 'back']]
+);
+check('a labeled expiry that is already over is still rejected', $expiredLabel['error'] === 'expired');
+
+$mixed = [
+    'operation' => 'success',
+    'matches' => ['14/10/2028', '15/12/2004', '01/01/2020'],
+    'ids' => ['290101400145'],
+];
+$mixedRead = CivilIdDocumentRead::interpret(
+    'mixed-front.png',
+    'mixed-back.png',
+    function () use ($mixed) {
+        return $mixed;
+    },
+    strtotime('2026-12-01 12:00:00 UTC')
+);
+check('unlabeled birth, issue, and expiry dates stay pending', $mixedRead['error'] === null
+    && $mixedRead['ambiguous'] === true
+    && $mixedRead['expiry'] === null);
+check('an unlabeled mix does not confirm just because one date was typed', CivilIdDocumentRead::confirmsSubmission(
+    $mixedRead,
+    '2028-10-14',
+    '290101400145',
+    '2026-12-02'
+) === false);
+check('an unlabeled mix is not a usable expiry', CivilIdDocumentRead::usableExpiry($mixed) === null);
+check('the scheduled recheck leaves the stored expiry unchanged when the dates are ambiguous', CivilIdDocumentRead::replacementExpiry(
+    '2031-01-01',
+    CivilIdDocumentRead::usableExpiry($mixed),
+    false
+) === null);
+check('a pending renewal still keeps its submitted expiry', CivilIdDocumentRead::replacementExpiry(
+    '2031-01-01',
+    '2028-10-14',
+    true
+) === null);
+
+$oneLine = function (array $lines) {
+    return [
+        'operation' => 'success',
+        'matches' => ['15/12/2004', '14/10/2032'],
+        'lines' => $lines,
+        'ids' => ['290010113031'],
+    ];
+};
+$readLine = function (array $lines) use ($oneLine) {
+    $payload = $oneLine($lines);
+    $result = CivilIdDocumentRead::interpret(
+        'line-front.png',
+        'line-back.png',
+        function () use ($payload) {
+            return $payload;
+        },
+        strtotime('2026-12-16 00:30:00 UTC')
+    );
+
+    return [$result, CivilIdDocumentRead::usableExpiry($payload), CivilIdDocumentRead::replacementExpiry(
+        '2028-10-14',
+        CivilIdDocumentRead::usableExpiry($payload),
+        false
+    )];
+};
+foreach ([
+    'Date of Birth 15/12/2004 Expiry Date 14/10/2032',
+    'Expiry Date 14/10/2032 Date of Birth 15/12/2004',
+    'تاريخ الميلاد 15/12/2004 تاريخ الانتهاء 14/10/2032',
+    'تاريخ الانتهاء 14/10/2032 تاريخ الميلاد 15/12/2004',
+] as $pairedLine) {
+    [$paired, $pairedUsable, $pairedNightly] = $readLine([$pairedLine]);
+    check('a paired expiry is 14 October 2032 for ' . $pairedLine, $paired['error'] === null
+        && $paired['ambiguous'] === false
+        && $paired['expiry'] === '2032-10-14'
+        && $pairedUsable === '2032-10-14'
+        && $pairedNightly === '2032-10-14');
+}
+[$issueAndExpiry, $issueUsable] = $readLine(['Date of Issue 01/01/2020 Expiry Date 14/10/2032']);
+check('issue and expiry on one line use only the expiry', $issueAndExpiry['error'] === null
+    && $issueAndExpiry['expiry'] === '2032-10-14'
+    && $issueUsable === '2032-10-14');
+foreach ([
+    '14/10/2029 14/10/2032',
+    'Expiry Date 14/10/2029 Expiry Date 14/10/2032',
+    'Expiry Date 15/12/2004 14/10/2032',
+    'Date of Birth Expiry Date 14/10/2032',
+] as $unclearLine) {
+    $unclearPayload = [
+        'operation' => 'success',
+        'matches' => ['14/10/2029', '14/10/2032'],
+        'lines' => [$unclearLine],
+        'ids' => [],
+    ];
+    $unclear = CivilIdDocumentRead::interpret(
+        'unclear-front.png',
+        'unclear-back.png',
+        function () use ($unclearPayload) {
+            return $unclearPayload;
+        },
+        strtotime('2026-12-16 00:30:00 UTC')
+    );
+    check('unclear dates stay pending for ' . $unclearLine, $unclear['error'] === null
+        && $unclear['ambiguous'] === true
+        && $unclear['expiry'] === null
+        && CivilIdDocumentRead::usableExpiry($unclearPayload) === null
+        && CivilIdDocumentRead::replacementExpiry('2028-10-14', CivilIdDocumentRead::usableExpiry($unclearPayload), false) === null
+        && CivilIdDocumentRead::confirmsSubmission($unclear, '2032-10-14', '290010113031', '2026-12-16') === false);
+}
+$birthOnlyPayload = [
+    'operation' => 'success',
+    'matches' => ['15/12/2004'],
+    'lines' => ['Date of Birth 15/12/2004'],
+    'ids' => [],
+];
+$birthOnly = CivilIdDocumentRead::interpret(
+    'birth-front.png',
+    'birth-back.png',
+    function () use ($birthOnlyPayload) {
+        return $birthOnlyPayload;
+    },
+    strtotime('2026-12-16 00:30:00 UTC')
+);
+check('a birth date alone is not an expiry and is not a rejection', $birthOnly['error'] === null
+    && $birthOnly['expiry'] === null
+    && CivilIdDocumentRead::usableExpiry($birthOnlyPayload) === null
+    && CivilIdDocumentRead::replacementExpiry('2028-10-14', null, false) === null);
+$kuwaitNow = strtotime('2026-12-16 00:30:00 UTC');
+foreach (['15/12/2026', '16/12/2026'] as $closedDay) {
+    $closedStorage = new MemoryStorage();
+    $closedStorage->files = [
+        'photos/old-front.png' => 'old-front',
+        'photos/old-back.png' => 'old-back',
+        'photos/new-front.png' => 'new-front',
+    ];
+    $closed = CivilIdDocumentRead::interpret(
+        'new-front.png',
+        'old-back.png',
+        function () use ($closedDay) {
+            return [
+                'operation' => 'success',
+                'matches' => [$closedDay],
+                'lines' => ['Expiry Date ' . $closedDay],
+                'ids' => ['290010113031'],
+            ];
+        },
+        $kuwaitNow,
+        ['replaced' => ['front']]
+    );
+    if ($closed['error'] === 'expired') {
+        CivilIdPhotoCommit::applyFailure(
+            $closedStorage,
+            [CivilIdPhotoCommit::plan('old-front.png', 'new-front.png')],
+            ['old-front.png', 'old-back.png']
+        );
+    }
+    check('a labelled expiry of ' . $closedDay . ' rejects the renewal and keeps the stored photos', $closed['error'] === 'expired'
+        && $closed['expiry'] === null
+        && ($closedStorage->files['photos/old-front.png'] ?? null) === 'old-front'
+        && ($closedStorage->files['photos/old-back.png'] ?? null) === 'old-back'
+        && !isset($closedStorage->files['photos/new-front.png']));
+}
+$clearFuture = CivilIdDocumentRead::interpret(
+    'future-front.png',
+    'future-back.png',
+    function () {
+        return [
+            'operation' => 'success',
+            'matches' => ['14/10/2032'],
+            'lines' => ['Expiry Date 14/10/2032'],
+            'ids' => ['290010113031'],
+        ];
+    },
+    $kuwaitNow
+);
+check('a clear future expiry can confirm when the number matches', CivilIdDocumentRead::confirmsSubmission(
+    $clearFuture,
+    '2032-10-14',
+    '290010113031',
+    '2026-12-16'
+) === true);
+check('a clear future expiry stays pending when the number differs', CivilIdDocumentRead::confirmsSubmission(
+    $clearFuture,
+    '2032-10-14',
+    '290010113099',
+    '2026-12-16'
+) === false);
+
+$ambiguousLines = [
+    'a date before and after one expiry label' => ['15/12/2004', 'Expiry Date', '14/10/2032'],
+    'a date before and after one Arabic expiry label' => ['15/12/2004', 'تاريخ الانتهاء', '14/10/2032'],
+    'two future dates around one expiry label' => ['14/10/2029', 'Expiry Date', '14/10/2032'],
+    'one date between expiry and birth labels' => ['Expiry Date 15/12/2004 Date of Birth'],
+];
+foreach ($ambiguousLines as $label => $lines) {
+    $payload = [
+        'operation' => 'success',
+        'matches' => ['15/12/2004', '14/10/2032'],
+        'lines' => $lines,
+        'ids' => ['290010113031'],
+    ];
+    $read = CivilIdDocumentRead::interpret(
+        'split-front.png',
+        'split-back.png',
+        function () use ($payload) {
+            return $payload;
+        },
+        strtotime('2026-12-16 00:30:00 UTC')
+    );
+    check($label . ' is not guessed', $read['error'] === null
+        && $read['ambiguous'] === true
+        && $read['expiry'] === null
+        && CivilIdDocumentRead::usableExpiry($payload) === null
+        && CivilIdDocumentRead::replacementExpiry('2028-10-14', CivilIdDocumentRead::usableExpiry($payload), false) === null
+        && CivilIdDocumentRead::confirmsSubmission($read, '2032-10-14', '290010113031', '2026-12-16') === false);
+}
+
+$storedBack = extractorLinePayload(['Expiry Date 14/10/2032']);
+$lineBoundaryNow = strtotime('2026-12-16 00:30:00 UTC');
+$readSplit = function (array $frontLines) use ($storedBack, $lineBoundaryNow) {
+    $front = extractorLinePayload($frontLines);
+
+    return CivilIdDocumentRead::interpret(
+        'replaced-front.png',
+        'stored-back.png',
+        function ($key) use ($front, $storedBack) {
+            if (strpos((string) $key, 'stored-back') !== false) {
+                return $storedBack;
+            }
+
+            return $front;
+        },
+        $lineBoundaryNow,
+        ['replaced' => ['front']]
+    );
+};
+$birthBesideLabel = [
+    'a birth pair must not become the expiry' => ['14/10/2032', 'Date of Birth 15/12/2004', 'Expiry Date'],
+    'an Arabic birth pair must not become the expiry' => ['14/10/2032', 'تاريخ الميلاد 15/12/2004', 'تاريخ الانتهاء'],
+];
+foreach ($birthBesideLabel as $label => $lines) {
+    $front = extractorLinePayload($lines);
+    $read = $readSplit($lines);
+    $usable = CivilIdDocumentRead::usableExpiry($front);
+    check($label, $read['error'] === null
+        && $read['ambiguous'] === true
+        && CivilIdDocumentRead::confirmsSubmission($read, '2032-10-14', '290010113031', '2026-12-16') === false
+        && $usable === null
+        && CivilIdDocumentRead::replacementExpiry('2028-10-14', $usable, false) === null);
+}
+$expiredBesideStray = [
+    'a labeled 2020 expiry rejects the replacement' => ['14/10/2032', 'Expiry Date 15/12/2020', 'Date of Issue'],
+    'an Arabic labeled 2020 expiry rejects the replacement' => ['14/10/2032', 'تاريخ الانتهاء 15/12/2020', 'تاريخ الإصدار'],
+];
+foreach ($expiredBesideStray as $label => $lines) {
+    $front = extractorLinePayload($lines);
+    $read = $readSplit($lines);
+    $usable = CivilIdDocumentRead::usableExpiry($front);
+    check($label, $read['error'] === 'expired'
+        && CivilIdDocumentRead::confirmsSubmission($read, '2032-10-14', '290010113031', '2026-12-16') === false
+        && $usable === '2020-12-15'
+        && CivilIdDocumentRead::replacementExpiry('2028-10-14', $usable, false) === '2020-12-15');
+}
+$keptSplit = [
+    'a date then its expiry label still wins' => ['14/10/2032', 'Expiry Date', '15/12/2004 Date of Birth'],
+    'an expiry label then its date still wins' => ['Date of Birth 15/12/2004', 'Expiry Date', '14/10/2032'],
+];
+foreach ($keptSplit as $label => $lines) {
+    $front = extractorLinePayload($lines);
+    check($label, CivilIdDocumentRead::usableExpiry($front) === '2032-10-14');
+}
 
 if ($failed > 0) {
     echo "{$failed} failed\n";

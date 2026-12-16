@@ -3352,17 +3352,24 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
                 $stored['candidate_civil_photo_front'] ?? null,
                 $stored['candidate_civil_photo_back'] ?? null,
             ];
-            $photosMatch = $this->sameCivilPhoto($stored['candidate_civil_photo_front'] ?? null, $loadedPhotos['front'] ?? null)
-                && $this->sameCivilPhoto($stored['candidate_civil_photo_back'] ?? null, $loadedPhotos['back'] ?? null);
-            if (
-                !$photosMatch
-                || \common\components\CivilIdPhotoCommit::keepNewerStudentExpiry(
-                    $this->getOldAttribute('candidate_updated_at'),
-                    $stored['candidate_updated_at'] ?? null,
-                    $stored['candidate_civil_expiry_date'] ?? null,
-                    $this->candidate_civil_expiry_date
-                )
-            ) {
+            $loadedCard = [
+                'front' => $loadedPhotos['front'] ?? null,
+                'back' => $loadedPhotos['back'] ?? null,
+                'id' => $this->getOldAttribute('candidate_civil_id'),
+                'updated_at' => $this->getOldAttribute('candidate_updated_at'),
+            ];
+            $storedCard = [
+                'front' => $stored['candidate_civil_photo_front'] ?? null,
+                'back' => $stored['candidate_civil_photo_back'] ?? null,
+                'id' => $stored['candidate_civil_id'] ?? null,
+                'updated_at' => $stored['candidate_updated_at'] ?? null,
+                'expiry' => $stored['candidate_civil_expiry_date'] ?? null,
+            ];
+            if (\common\components\CivilIdPhotoCommit::renewalConflicts(
+                $loadedCard,
+                $storedCard,
+                $this->candidate_civil_expiry_date
+            )) {
                 $this->addError(
                     'candidate_civil_expiry_date',
                     Yii::t('candidate', 'Civil ID was updated. Review the latest card and try again.')
@@ -3390,9 +3397,10 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
 
             $updated = static::updateAll($values, ['and',
                 ['candidate_id' => $this->candidate_id],
-                ['candidate_civil_photo_front' => $loadedPhotos['front']],
-                ['candidate_civil_photo_back' => $loadedPhotos['back']],
-                ['candidate_updated_at' => $stored['candidate_updated_at']],
+                \common\components\CivilIdPhotoCommit::renewalWriteGuard(
+                    $loadedCard,
+                    $stored['candidate_updated_at'] ?? null
+                ),
             ]);
             if ($updated === 1) {
                 $this->finishCivilPhotoReplacement();
@@ -3467,11 +3475,19 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
      */
     private function submittedCivilRenewalMatches(array $stored): bool
     {
-        return $this->sameCivilPhoto($stored['candidate_civil_id'] ?? null, $this->candidate_civil_id)
-            && substr((string) ($stored['candidate_civil_expiry_date'] ?? ''), 0, 10) === substr((string) $this->candidate_civil_expiry_date, 0, 10)
-            && (int) ($stored['candidate_civil_need_verification'] ?? 0) === (int) (bool) $this->candidate_civil_need_verification
-            && $this->sameCivilPhoto($stored['candidate_civil_photo_front'] ?? null, $this->candidate_civil_photo_front)
-            && $this->sameCivilPhoto($stored['candidate_civil_photo_back'] ?? null, $this->candidate_civil_photo_back);
+        return \common\components\CivilIdPhotoCommit::renewalAlreadyStored([
+            'id' => $stored['candidate_civil_id'] ?? null,
+            'expiry' => $stored['candidate_civil_expiry_date'] ?? null,
+            'pending' => (int) ($stored['candidate_civil_need_verification'] ?? 0),
+            'front' => $stored['candidate_civil_photo_front'] ?? null,
+            'back' => $stored['candidate_civil_photo_back'] ?? null,
+        ], [
+            'id' => $this->candidate_civil_id,
+            'expiry' => $this->candidate_civil_expiry_date,
+            'pending' => (int) (bool) $this->candidate_civil_need_verification,
+            'front' => $this->candidate_civil_photo_front,
+            'back' => $this->candidate_civil_photo_back,
+        ]);
     }
 
     /**

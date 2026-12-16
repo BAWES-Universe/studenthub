@@ -74,6 +74,72 @@ class CivilIdPhotoCommit
     }
 
     /**
+     * The renewal already stored is an identical retry. It includes the number.
+     *
+     * @param array{id?: mixed, expiry?: mixed, pending?: mixed, front?: mixed, back?: mixed} $stored
+     * @param array{id?: mixed, expiry?: mixed, pending?: mixed, front?: mixed, back?: mixed} $submitted
+     */
+    public static function renewalAlreadyStored(array $stored, array $submitted): bool
+    {
+        return self::sameText($stored['id'] ?? null, $submitted['id'] ?? null)
+            && substr((string) ($stored['expiry'] ?? ''), 0, 10) === substr((string) ($submitted['expiry'] ?? ''), 0, 10)
+            && (int) ($stored['pending'] ?? 0) === (int) ($submitted['pending'] ?? 0)
+            && self::sameText($stored['front'] ?? null, $submitted['front'] ?? null)
+            && self::sameText($stored['back'] ?? null, $submitted['back'] ?? null);
+    }
+
+    /**
+     * A staff number-only edit, including one in the same second, conflicts.
+     * A renewal whose stored number is still the number this request loaded does not.
+     *
+     * @param array{id?: mixed, front?: mixed, back?: mixed, updated_at?: mixed} $loaded
+     * @param array{id?: mixed, front?: mixed, back?: mixed, updated_at?: mixed, expiry?: mixed} $stored
+     * @param mixed $submittedExpiry
+     */
+    public static function renewalConflicts(array $loaded, array $stored, $submittedExpiry): bool
+    {
+        $photosMatch = self::sameText($stored['front'] ?? null, $loaded['front'] ?? null)
+            && self::sameText($stored['back'] ?? null, $loaded['back'] ?? null);
+        $numberMatch = self::sameText($stored['id'] ?? null, $loaded['id'] ?? null);
+        if (!$photosMatch || !$numberMatch) {
+            return true;
+        }
+
+        return self::keepNewerStudentExpiry(
+            $loaded['updated_at'] ?? null,
+            $stored['updated_at'] ?? null,
+            $stored['expiry'] ?? null,
+            $submittedExpiry
+        );
+    }
+
+    /**
+     * The conditional write must still see the number this request loaded.
+     *
+     * @param array{id?: mixed, front?: mixed, back?: mixed} $loaded
+     * @param mixed $storedUpdatedAt
+     * @return array<string, mixed>
+     */
+    public static function renewalWriteGuard(array $loaded, $storedUpdatedAt): array
+    {
+        return [
+            'candidate_civil_photo_front' => $loaded['front'] ?? null,
+            'candidate_civil_photo_back' => $loaded['back'] ?? null,
+            'candidate_civil_id' => $loaded['id'] ?? null,
+            'candidate_updated_at' => $storedUpdatedAt,
+        ];
+    }
+
+    /**
+     * @param mixed $left
+     * @param mixed $right
+     */
+    private static function sameText($left, $right): bool
+    {
+        return trim((string) $left) === trim((string) $right);
+    }
+
+    /**
      * Files to delete after the database outcome is known.
      * A committed row keeps every key it still stores, including one key shared
      * by both sides. An uncommitted row keeps its previous files and drops the

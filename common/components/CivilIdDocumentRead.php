@@ -59,6 +59,7 @@ class CivilIdDocumentRead
         $dateConflict = false;
         $unreadableReplacement = false;
         $incomplete = false;
+        $ambiguous = false;
 
         $readSide = function ($stored, $takeId, $side) use (
             $read,
@@ -71,7 +72,8 @@ class CivilIdDocumentRead
             &$foundDate,
             &$dateConflict,
             &$unreadableReplacement,
-            &$incomplete
+            &$incomplete,
+            &$ambiguous
         ) {
             $isReplacement = in_array($side, $replaced, true);
 
@@ -93,13 +95,14 @@ class CivilIdDocumentRead
                 return;
             }
 
-            $matches = isset($response['matches']) && is_array($response['matches'])
-                ? $response['matches']
-                : [];
-            $day = '';
-            if (count($matches) > 0) {
-                $day = self::readerCalendarDay((string) array_pop($matches));
+            $evidence = self::expiryEvidence(is_array($response) ? $response : []);
+            if ($evidence['kind'] === 'ambiguous') {
+                // Several dates without one labeled expiry are not a date order
+                // to guess from, and they are not proof that the card is expired.
+                $ambiguous = true;
+                return;
             }
+            $day = $evidence['kind'] === 'day' ? (string) $evidence['day'] : '';
 
             if ($day === '') {
                 if ($isReplacement) {
@@ -128,6 +131,10 @@ class CivilIdDocumentRead
         $readSide($frontStored, true, 'front');
         $readSide($backStored, false, 'back');
 
+        if ($ambiguous) {
+            $expiry = null;
+        }
+
         return [
             'keys' => $keys,
             'expiry' => $expiry,
@@ -136,6 +143,261 @@ class CivilIdDocumentRead
             'dateConflict' => $dateConflict,
             'unreadableReplacement' => $unreadableReplacement,
             'incomplete' => $incomplete,
+            'ambiguous' => $ambiguous,
+        ];
+    }
+
+    /**
+     * One labeled expiry, or one date when the card shows no competing date, is usable.
+     * Several unlabeled dates are ambiguous. The latest date and the typed date are not evidence.
+     *
+     * @param array<string, mixed> $response
+     * @return array{kind: string, day: ?string}
+     */
+    public static function expiryEvidence(array $response): array
+    {
+        $none = ['kind' => 'none', 'day' => null];
+        if (isset($response['lines']) && is_array($response['lines']) && $response['lines'] !== []) {
+            return self::expiryFromLines($response['lines']);
+        }
+
+        $matches = isset($response['matches']) && is_array($response['matches'])
+            ? $response['matches']
+            : [];
+        $days = [];
+        foreach ($matches as $match) {
+            $day = self::readerCalendarDay((string) $match);
+            if ($day !== '') {
+                $days[$day] = $day;
+            }
+        }
+        $days = array_values($days);
+        if (count($days) === 1) {
+            return ['kind' => 'day', 'day' => $days[0]];
+        }
+        if (count($days) > 1) {
+            return ['kind' => 'ambiguous', 'day' => null];
+        }
+
+        return $none;
+    }
+
+    /**
+     * A date belongs to the label on its own line, or to a label on a
+     * neighboring line only when no complete pair sits between them.
+     * A birth pair cannot be split so its date becomes the expiry.
+     *
+     * @param array<int, mixed> $lines
+     * @return array{kind: string, day: ?string}
+     */
+    private static function expiryFromLines(array $lines): array
+    {
+        $none = ['kind' => 'none', 'day' => null];
+        $ambiguous = ['kind' => 'ambiguous', 'day' => null];
+        $items = [];
+        $run = [];
+        $takeRun = function () use (&$items, &$run) {
+            if ($run === []) {
+                return true;
+            }
+            $resolved = self::pairsFromTokenRun($run);
+            $run = [];
+            if ($resolved === null) {
+                return false;
+            }
+            foreach ($resolved as $item) {
+                $items[] = $item;
+            }
+
+            return true;
+        };
+
+        foreach ($lines as $line) {
+            $text = trim((string) $line);
+            if ($text === '') {
+                continue;
+            }
+            $tokens = self::lineTokens($text);
+            if ($tokens === []) {
+                continue;
+            }
+            if (count($tokens) >= 2) {
+                $locked = self::pairsFromTokenRun($tokens);
+                if ($locked === null || !$takeRun()) {
+                    return $ambiguous;
+                }
+                foreach ($locked as $item) {
+                    $items[] = $item;
+                }
+                continue;
+            }
+            $run[] = $tokens[0];
+        }
+        if (!$takeRun()) {
+            return $ambiguous;
+        }
+        if ($items === []) {
+            return $none;
+        }
+
+        $expiryDays = [];
+        $unlabeled = [];
+        $sawOtherLabel = false;
+        foreach ($items as $item) {
+            if ($item['day'] === null) {
+                if ($item['label'] !== null && $item['label'] !== 'expiry') {
+                    $sawOtherLabel = true;
+                }
+                continue;
+            }
+            if ($item['label'] === 'expiry') {
+                $expiryDays[$item['day']] = $item['day'];
+            } elseif ($item['label'] === null) {
+                $unlabeled[$item['day']] = $item['day'];
+            } else {
+                $sawOtherLabel = true;
+            }
+        }
+
+        $expiryDays = array_values($expiryDays);
+        if (count($expiryDays) === 1) {
+            return ['kind' => 'day', 'day' => $expiryDays[0]];
+        }
+        if (count($expiryDays) > 1) {
+            return $ambiguous;
+        }
+
+        $unlabeled = array_values($unlabeled);
+        if ($sawOtherLabel || count($unlabeled) > 1) {
+            return $ambiguous;
+        }
+        if (count($unlabeled) === 1) {
+            return ['kind' => 'day', 'day' => $unlabeled[0]];
+        }
+
+        return $none;
+    }
+
+    /**
+     * A complete label-then-date or date-then-label run. A single date stays unlabeled.
+     * Two dates, or a date between two labels, is not a pair.
+     *
+     * @param array<int, array{kind: string, label: ?string, day: ?string}> $tokens
+     * @return array<int, array{label: ?string, day: ?string}>|null
+     */
+    private static function pairsFromTokenRun(array $tokens): ?array
+    {
+        $count = count($tokens);
+        if ($count === 1 && $tokens[0]['kind'] === 'date') {
+            return [['label' => null, 'day' => $tokens[0]['day']]];
+        }
+        if ($count === 1 && $tokens[0]['kind'] === 'label') {
+            return [['label' => $tokens[0]['label'], 'day' => null]];
+        }
+        for ($index = 1; $index < $count; $index++) {
+            if ($tokens[$index]['kind'] === $tokens[$index - 1]['kind']) {
+                return null;
+            }
+        }
+        if ($count % 2 !== 0) {
+            return null;
+        }
+
+        $items = [];
+        if ($tokens[0]['kind'] === 'label') {
+            for ($index = 0; $index < $count; $index += 2) {
+                $items[] = ['label' => $tokens[$index]['label'], 'day' => $tokens[$index + 1]['day']];
+            }
+        } else {
+            for ($index = 0; $index < $count; $index += 2) {
+                $items[] = ['label' => $tokens[$index + 1]['label'], 'day' => $tokens[$index]['day']];
+            }
+        }
+
+        return $items;
+    }
+
+    /**
+     * @return array<int, array{at: int, length: int, kind: string, label: ?string, day: ?string}>
+     */
+    private static function lineTokens(string $text): array
+    {
+        $value = function_exists('mb_strtolower')
+            ? mb_strtolower($text, 'UTF-8')
+            : strtolower($text);
+        $spans = [];
+        foreach (self::labelNeedles() as $label => $needles) {
+            foreach ($needles as $needle) {
+                $pattern = preg_match('/[^\x20-\x7E]/', $needle) === 1
+                    ? '/' . preg_quote($needle, '/') . '/u'
+                    : '/\b' . preg_quote($needle, '/') . '\b/u';
+                if (preg_match_all($pattern, $value, $found, PREG_OFFSET_CAPTURE) < 1) {
+                    continue;
+                }
+                foreach ($found[0] as $hit) {
+                    $spans[] = [
+                        'at' => (int) $hit[1],
+                        'length' => strlen((string) $hit[0]),
+                        'kind' => 'label',
+                        'label' => $label,
+                        'day' => null,
+                    ];
+                }
+            }
+        }
+        if (preg_match_all('/\b\d{1,2}\/\d{1,2}\/\d{4}\b/', $value, $found, PREG_OFFSET_CAPTURE) >= 1) {
+            foreach ($found[0] as $hit) {
+                $day = self::readerCalendarDay((string) $hit[0]);
+                if ($day === '') {
+                    continue;
+                }
+                $spans[] = [
+                    'at' => (int) $hit[1],
+                    'length' => strlen((string) $hit[0]),
+                    'kind' => 'date',
+                    'label' => null,
+                    'day' => $day,
+                ];
+            }
+        }
+        usort($spans, static function (array $left, array $right): int {
+            if ($left['length'] !== $right['length']) {
+                return $right['length'] <=> $left['length'];
+            }
+
+            return $left['at'] <=> $right['at'];
+        });
+        $kept = [];
+        foreach ($spans as $span) {
+            $overlaps = false;
+            foreach ($kept as $chosen) {
+                if ($span['at'] < $chosen['at'] + $chosen['length'] && $chosen['at'] < $span['at'] + $span['length']) {
+                    $overlaps = true;
+                    break;
+                }
+            }
+            if (!$overlaps) {
+                $kept[] = $span;
+            }
+        }
+        usort($kept, static function (array $left, array $right): int {
+            return $left['at'] <=> $right['at'];
+        });
+
+        return $kept;
+    }
+
+    /**
+     * Longer labels are listed first so a short word cannot claim part of them.
+     *
+     * @return array<string, array<int, string>>
+     */
+    private static function labelNeedles(): array
+    {
+        return [
+            'expiry' => ['date of expiry', 'expiry date', 'expiry', 'تاريخ الانتهاء', 'تاريخ الإنتهاء', 'الانتهاء', 'الإنتهاء'],
+            'birth' => ['date of birth', 'birth', 'dob', 'تاريخ الميلاد', 'الميلاد'],
+            'issue' => ['date of issue', 'issue date', 'issue', 'تاريخ الإصدار', 'تاريخ الاصدار', 'الإصدار', 'الاصدار'],
         ];
     }
 
@@ -176,16 +438,9 @@ class CivilIdDocumentRead
             return null;
         }
 
-        $matches = isset($response['matches']) && is_array($response['matches'])
-            ? $response['matches']
-            : [];
-        if ($matches === []) {
-            return null;
-        }
+        $evidence = self::expiryEvidence($response);
 
-        $day = self::readerCalendarDay((string) array_pop($matches));
-
-        return $day === '' ? null : $day;
+        return $evidence['kind'] === 'day' ? $evidence['day'] : null;
     }
 
     /**
@@ -220,7 +475,7 @@ class CivilIdDocumentRead
 
         // Two future dates, an unreadable replacement, or a side that is still
         // missing or expired cannot confirm. An empty recognized ID still can.
-        if (!empty($result['dateConflict']) || !empty($result['unreadableReplacement']) || !empty($result['incomplete'])) {
+        if (!empty($result['ambiguous']) || !empty($result['dateConflict']) || !empty($result['unreadableReplacement']) || !empty($result['incomplete'])) {
             return false;
         }
 
