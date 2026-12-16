@@ -271,7 +271,10 @@ class CandidateController extends Controller
 
         $model->candidate_email = Yii::$app->request->getBodyParam("email");
         $model->candidate_phone = Yii::$app->request->getBodyParam("phone");
-        $model->candidate_civil_id = Yii::$app->request->getBodyParam("civil_id");
+        $body = Yii::$app->request->getBodyParams();
+        if (array_key_exists('civil_id', $body)) {
+            $model->candidate_civil_id = $body['civil_id'];
+        }
 
         $photoFront = Yii::$app->request->getBodyParam("photo_front");
         if (!empty($photoFront)) {
@@ -294,7 +297,9 @@ class CandidateController extends Controller
         $model->candidate_gender = Yii::$app->request->getBodyParam("candidate_gender");
         $model->candidate_objective = Yii::$app->request->getBodyParam("candidate_objective");
         $model->candidate_birth_date = Yii::$app->request->getBodyParam("birth_date")? date('Y-m-d', strtotime(Yii::$app->request->getBodyParam("birth_date"))): null;
-        $model->candidate_civil_expiry_date = Yii::$app->request->getBodyParam("expiry_date")? date('Y-m-d', strtotime(Yii::$app->request->getBodyParam("expiry_date"))): null;
+        if (array_key_exists('expiry_date', $body)) {
+            $model->candidate_civil_expiry_date = $body['expiry_date'] ? date('Y-m-d', strtotime($body['expiry_date'])) : null;
+        }
 
         $model->candidate_resume = Yii::$app->request->getBodyParam("resume");
         $model->candidate_latitude = Yii::$app->request->getBodyParam("latitude");

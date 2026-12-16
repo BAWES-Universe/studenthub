@@ -209,6 +209,15 @@ class Candidate extends \common\models\Candidate {
      * @param bool $insert
      * @return bool
      */
+    public function save($runValidation = true, $attributeNames = null)
+    {
+        if (!$this->stageChangedCivilPhotos()) {
+            return false;
+        }
+
+        return parent::save($runValidation, $attributeNames);
+    }
+
     public function beforeSave($insert)
     {
         if (!parent::beforeSave($insert)) {
@@ -229,11 +238,11 @@ class Candidate extends \common\models\Candidate {
                 return false;
             }
 
-            if ($this->candidate_civil_photo_front && !$this->updateCivilId('front')) {
+            if ($this->candidate_civil_photo_front && !$this->civilPhotoAlreadyStaged('front') && !$this->updateCivilId('front')) {
                 return false;
             }
 
-            if ($this->candidate_civil_photo_back && !$this->updateCivilId('back')) {
+            if ($this->candidate_civil_photo_back && !$this->civilPhotoAlreadyStaged('back') && !$this->updateCivilId('back')) {
                 return false;
             }
         }
@@ -256,17 +265,19 @@ class Candidate extends \common\models\Candidate {
             }
 
             if (
-                isset($this->oldAttributes['candidate_civil_photo_front']) && 
-                $this->candidate_civil_photo_front != $this->oldAttributes['candidate_civil_photo_front'] &&
-                !$this->updateCivilId('front')
+                $this->candidate_civil_photo_front
+                && $this->candidate_civil_photo_front != ($this->oldAttributes['candidate_civil_photo_front'] ?? null)
+                && !$this->civilPhotoAlreadyStaged('front')
+                && !$this->updateCivilId('front')
             ) {
                 return false;
             }
 
             if (
-                isset($this->oldAttributes['candidate_civil_photo_back']) && 
-                $this->candidate_civil_photo_back != $this->oldAttributes['candidate_civil_photo_back'] &&
-                !$this->updateCivilId('back')
+                $this->candidate_civil_photo_back
+                && $this->candidate_civil_photo_back != ($this->oldAttributes['candidate_civil_photo_back'] ?? null)
+                && !$this->civilPhotoAlreadyStaged('back')
+                && !$this->updateCivilId('back')
             ) {
                 return false;
             }
