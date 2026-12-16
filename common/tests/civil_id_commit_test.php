@@ -928,6 +928,103 @@ foreach ($keptSplit as $label => $lines) {
     check($label, CivilIdDocumentRead::usableExpiry($front) === '2032-10-14');
 }
 
+$loadedRenewal = [
+    'id' => '290010113031',
+    'front' => 'old-front.png',
+    'back' => 'old-back.png',
+    'updated_at' => '2028-01-01 10:00:00',
+    'expiry' => '2028-01-01',
+];
+$sameSecondEdit = [
+    'id' => '290010113031',
+    'front' => 'old-front.png',
+    'back' => 'old-back.png',
+    'updated_at' => '2028-01-01 10:00:00',
+    'expiry' => '2032-08-08',
+];
+check('a same-second date edit blocks the slow renewal', CivilIdPhotoCommit::renewalConflicts(
+    $loadedRenewal,
+    $sameSecondEdit,
+    '2030-03-03'
+) === true);
+$shorterEdit = $sameSecondEdit;
+$shorterEdit['updated_at'] = '2028-01-01 10:00:01';
+$shorterEdit['expiry'] = '2029-01-01';
+check('a later shorter date blocks the slow renewal', CivilIdPhotoCommit::renewalConflicts(
+    $loadedRenewal,
+    $shorterEdit,
+    '2030-03-03'
+) === true);
+$nightlyLoaded = $loadedRenewal;
+$nightlyLoaded['expiry'] = '2032-08-08';
+check('a nightly correction already on the loaded row does not block', CivilIdPhotoCommit::renewalConflicts(
+    $nightlyLoaded,
+    $sameSecondEdit,
+    '2030-03-03'
+) === false);
+$loadedGuard = CivilIdPhotoCommit::renewalWriteGuard($loadedRenewal, $loadedRenewal['updated_at']);
+check('the conditional write still requires the loaded expiry', $loadedGuard['candidate_civil_expiry_date'] === '2028-01-01'
+    && $loadedGuard['candidate_updated_at'] === '2028-01-01 10:00:00'
+    && $loadedGuard['candidate_civil_photo_front'] === 'old-front.png'
+    && $loadedGuard['candidate_civil_photo_back'] === 'old-back.png');
+
+$hiddenExpiry = [
+    'unlabeled dates before a clear expired line reject the replacement' => ['15/12/2004', '01/01/2020', 'Expiry Date 14/10/2020'],
+    'unlabeled dates after a clear expired line reject the replacement' => ['Expiry Date 14/10/2020', '15/12/2004', '01/01/2020'],
+    'an Arabic expiry stays expired beside unlabeled dates' => ['15/12/2004', '01/01/2020', 'تاريخ الانتهاء 14/10/2020'],
+];
+foreach ($hiddenExpiry as $label => $lines) {
+    $front = extractorLinePayload($lines);
+    $read = $readSplit($lines);
+    $usable = CivilIdDocumentRead::usableExpiry($front);
+    check($label, $read['error'] === 'expired'
+        && $read['ambiguous'] === false
+        && CivilIdDocumentRead::confirmsSubmission($read, '2032-10-14', '290010113031', '2026-12-16') === false
+        && $usable === '2020-10-14'
+        && CivilIdDocumentRead::replacementExpiry('2028-10-14', $usable, false) === '2020-10-14');
+}
+$todayBesideUnlabeled = extractorLinePayload(['15/12/2004', '01/01/2020', 'Expiry Date 16/12/2026']);
+$todayRead = CivilIdDocumentRead::interpret(
+    'replaced-front.png',
+    'stored-back.png',
+    function ($key) use ($todayBesideUnlabeled, $storedBack) {
+        if (strpos((string) $key, 'stored-back') !== false) {
+            return $storedBack;
+        }
+
+        return $todayBesideUnlabeled;
+    },
+    strtotime('2026-12-15 21:30:00 UTC'),
+    ['replaced' => ['front']]
+);
+check('Kuwait today beside unlabeled dates rejects the replacement', $todayRead['error'] === 'expired'
+    && CivilIdDocumentRead::usableExpiry($todayBesideUnlabeled) === '2026-12-16');
+$conflictingExpiries = extractorLinePayload(['Expiry Date 14/10/2020', 'Expiry Date 14/10/2032']);
+$conflictRead = $readSplit(['Expiry Date 14/10/2020', 'Expiry Date 14/10/2032']);
+check('conflicting explicit expiries stay pending', $conflictRead['error'] === null
+    && $conflictRead['ambiguous'] === true
+    && $conflictRead['expiry'] === null
+    && CivilIdDocumentRead::usableExpiry($conflictingExpiries) === null
+    && CivilIdDocumentRead::replacementExpiry('2028-10-14', CivilIdDocumentRead::usableExpiry($conflictingExpiries), false) === null);
+
+$conflictsWithNoise = [
+    'mixed second line' => ['Expiry Date 14/10/2032', 'Expiry Date 14/10/2020 15/12/2004'],
+    'mixed first line' => ['Expiry Date 14/10/2020 15/12/2004', 'Expiry Date 14/10/2032'],
+    'reverse years' => ['Expiry Date 14/10/2020', 'Expiry Date 14/10/2032 15/12/2004'],
+    'Arabic' => ['تاريخ الانتهاء 14/10/2032', 'تاريخ الانتهاء 14/10/2020 15/12/2004'],
+    'two future dates' => ['Expiry Date 14/10/2032', 'Expiry Date 14/10/2030 15/12/2004'],
+    'split competing label' => ['Expiry Date 14/10/2032', 'Expiry Date', '14/10/2020', '15/12/2004'],
+];
+foreach ($conflictsWithNoise as $name => $lines) {
+    $r = $readSplit($lines);
+    $day = CivilIdDocumentRead::usableExpiry(extractorLinePayload($lines));
+    check('competing expiry stays pending - ' . $name,
+        $r['error'] === null && $r['ambiguous'] === true && $r['expiry'] === null
+        && !CivilIdDocumentRead::confirmsSubmission($r, '2032-10-14', '290010113031', '2026-12-16')
+        && $day === null
+        && CivilIdDocumentRead::replacementExpiry('2028-10-14', $day, false) === null);
+}
+
 if ($failed > 0) {
     echo "{$failed} failed\n";
     exit(1);

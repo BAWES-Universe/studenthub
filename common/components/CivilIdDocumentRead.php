@@ -196,20 +196,31 @@ class CivilIdDocumentRead
         $ambiguous = ['kind' => 'ambiguous', 'day' => null];
         $items = [];
         $run = [];
-        $takeRun = function () use (&$items, &$run) {
-            if ($run === []) {
-                return true;
+        $unresolved = false;
+        $competingExpiry = false;
+        $markUnresolved = function (array $tokens) use (&$unresolved, &$competingExpiry) {
+            $unresolved = true;
+            foreach ($tokens as $token) {
+                if (($token['kind'] ?? '') === 'label' && ($token['label'] ?? '') === 'expiry') {
+                    $competingExpiry = true;
+                    break;
+                }
             }
-            $resolved = self::pairsFromTokenRun($run);
+        };
+        $takeRun = function () use (&$items, &$run, $markUnresolved) {
+            if ($run === []) {
+                return;
+            }
+            $tokens = $run;
             $run = [];
+            $resolved = self::pairsFromTokenRun($tokens);
             if ($resolved === null) {
-                return false;
+                $markUnresolved($tokens);
+                return;
             }
             foreach ($resolved as $item) {
                 $items[] = $item;
             }
-
-            return true;
         };
 
         foreach ($lines as $line) {
@@ -223,8 +234,10 @@ class CivilIdDocumentRead
             }
             if (count($tokens) >= 2) {
                 $locked = self::pairsFromTokenRun($tokens);
-                if ($locked === null || !$takeRun()) {
-                    return $ambiguous;
+                $takeRun();
+                if ($locked === null) {
+                    $markUnresolved($tokens);
+                    continue;
                 }
                 foreach ($locked as $item) {
                     $items[] = $item;
@@ -233,11 +246,9 @@ class CivilIdDocumentRead
             }
             $run[] = $tokens[0];
         }
-        if (!$takeRun()) {
-            return $ambiguous;
-        }
+        $takeRun();
         if ($items === []) {
-            return $none;
+            return $unresolved ? $ambiguous : $none;
         }
 
         $expiryDays = [];
@@ -260,10 +271,16 @@ class CivilIdDocumentRead
         }
 
         $expiryDays = array_values($expiryDays);
+        // A second expiry label whose dates could not be paired is competing
+        // evidence. One clear expiry does not confirm, reject, or replace it.
+        // Unlabeled dates are not that kind of evidence.
+        if ($competingExpiry) {
+            return $ambiguous;
+        }
         if (count($expiryDays) === 1) {
             return ['kind' => 'day', 'day' => $expiryDays[0]];
         }
-        if (count($expiryDays) > 1) {
+        if (count($expiryDays) > 1 || $unresolved) {
             return $ambiguous;
         }
 

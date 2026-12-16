@@ -105,6 +105,17 @@ class CivilIdPhotoCommit
             return true;
         }
 
+        // The date now stored is not the date this request loaded. A longer
+        // date is not evidence that it is newer, and the same whole second
+        // cannot separate a student edit from a nightly correction.
+        if (array_key_exists('expiry', $loaded)) {
+            $loadedDay = substr((string) $loaded['expiry'], 0, 10);
+            $storedDay = substr((string) ($stored['expiry'] ?? ''), 0, 10);
+            if ($loadedDay !== $storedDay) {
+                return true;
+            }
+        }
+
         return self::keepNewerStudentExpiry(
             $loaded['updated_at'] ?? null,
             $stored['updated_at'] ?? null,
@@ -122,12 +133,17 @@ class CivilIdPhotoCommit
      */
     public static function renewalWriteGuard(array $loaded, $storedUpdatedAt): array
     {
-        return [
+        $guard = [
             'candidate_civil_photo_front' => $loaded['front'] ?? null,
             'candidate_civil_photo_back' => $loaded['back'] ?? null,
             'candidate_civil_id' => $loaded['id'] ?? null,
             'candidate_updated_at' => $storedUpdatedAt,
         ];
+        if (array_key_exists('expiry', $loaded)) {
+            $guard['candidate_civil_expiry_date'] = $loaded['expiry'];
+        }
+
+        return $guard;
     }
 
     /**
