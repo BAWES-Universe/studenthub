@@ -182,7 +182,7 @@ class Campaign extends \yii\db\ActiveRecord
         }*/
 
         $rows = $this->getCandidates()
-            ->select ('candidate_created_at, COUNT(*) as total')
+            ->select ('MIN(candidate_created_at) AS candidate_created_at, COUNT(*) as total')
             //->andWhere('DATE(`order_created_at`) >= DATE("'.$date_start.'") AND DATE(`order_created_at`) < DATE("'.$date_end.'")')
             ->groupBy (new Expression('MONTH(candidate_created_at), YEAR(candidate_created_at)'))
             ->orderBy('candidate_created_at')
@@ -227,7 +227,7 @@ class Campaign extends \yii\db\ActiveRecord
         }*/
 
         $rows = $this->getContacts()
-            ->select ('contact_created_at, COUNT(*) as total')
+            ->select ('MIN(contact_created_at) AS contact_created_at, COUNT(*) as total')
             //->andWhere('DATE(`order_created_at`) >= DATE("'.$date_start.'") AND DATE(`order_created_at`) < DATE("'.$date_end.'")')
             ->groupBy (new Expression('MONTH(contact_created_at), YEAR(contact_created_at)'))
             ->orderBy('contact_created_at')
